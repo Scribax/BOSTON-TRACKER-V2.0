@@ -70,6 +70,7 @@ class _BostonTrackerAppState extends State<BostonTrackerApp> {
         debugShowCheckedModeBanner: false,
         theme: AppTheme.lightTheme,
         darkTheme: AppTheme.darkTheme,
+        themeMode: ThemeMode.light,
         routerConfig: _router,
       ),
     );

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import '../bloc/auth/auth_bloc.dart';
 import '../config/theme.dart';
@@ -43,8 +44,10 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppTheme.backgroundLight,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.dark,
+      child: Scaffold(
+        backgroundColor: AppTheme.backgroundLight,
       body: BlocListener<AuthBloc, AuthState>(
         listener: (context, state) {
           if (state is AuthLoading) {
@@ -119,7 +122,11 @@ class _LoginScreenState extends State<LoginScreen> {
                           textInputAction: TextInputAction.next,
                           decoration: InputDecoration(
                             hintText: 'Legajo (ej: DEL001)',
-                            prefixIcon: const Icon(Icons.badge_outlined),
+                            hintStyle: const TextStyle(color: AppTheme.textSecondary),
+                            prefixIcon: const Icon(
+                              Icons.badge_outlined,
+                              color: AppTheme.textSecondary,
+                            ),
                             filled: true,
                             fillColor: Colors.white,
                             border: OutlineInputBorder(
@@ -127,6 +134,7 @@ class _LoginScreenState extends State<LoginScreen> {
                               borderSide: BorderSide.none,
                             ),
                           ),
+                          style: const TextStyle(color: AppTheme.textPrimary),
                         ),
                         
                         const SizedBox(height: 16),
@@ -139,12 +147,17 @@ class _LoginScreenState extends State<LoginScreen> {
                           onSubmitted: (_) => _login(),
                           decoration: InputDecoration(
                             hintText: 'Contraseña',
-                            prefixIcon: const Icon(Icons.lock_outline),
+                            hintStyle: const TextStyle(color: AppTheme.textSecondary),
+                            prefixIcon: const Icon(
+                              Icons.lock_outline,
+                              color: AppTheme.textSecondary,
+                            ),
                             suffixIcon: IconButton(
                               icon: Icon(
                                 _obscurePassword
                                     ? Icons.visibility_outlined
                                     : Icons.visibility_off_outlined,
+                                color: AppTheme.textSecondary,
                               ),
                               onPressed: () {
                                 setState(() {
@@ -159,6 +172,7 @@ class _LoginScreenState extends State<LoginScreen> {
                               borderSide: BorderSide.none,
                             ),
                           ),
+                          style: const TextStyle(color: AppTheme.textPrimary),
                         ),
                         
                         const SizedBox(height: 32),
@@ -191,6 +205,7 @@ class _LoginScreenState extends State<LoginScreen> {
           ),
         ),
       ),
+    ),
     );
   }
 }

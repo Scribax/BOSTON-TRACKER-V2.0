@@ -3,6 +3,7 @@ import 'package:equatable/equatable.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import '../../models/user.dart';
 import '../../services/api_service.dart';
+import '../../services/app_session.dart';
 import '../../services/foreground_service.dart';
 import '../../services/storage_service.dart';
 
@@ -164,7 +165,9 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
           return;
         }
 
+        AppSession.instance.socketService.disconnect();
         await DeliveryForegroundService.clearState();
+        await DeliveryForegroundService.stop();
         await _storageService.clearAll();
         emit(const AuthUnauthenticated());
       } else {
@@ -227,6 +230,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
   ) async {
     emit(AuthLoading());
     _apiService.invalidateCache();
+    AppSession.instance.socketService.disconnect();
     await DeliveryForegroundService.clearState();
     await DeliveryForegroundService.stop();
     await _storageService.clearAll();

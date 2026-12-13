@@ -199,51 +199,72 @@ export const startDeliveryTrip = async (
       return;
     }
 
-    const existingTrip = await Trip.findOne({
-      where: { deliveryId, status: 'active' },
-    });
-
-    if (existingTrip) {
+    if (!delivery.isActive) {
       res.status(400).json({
         success: false,
-        message: 'Ya hay un viaje activo para este delivery',
-        error: 'Active trip exists',
+        message: 'No se puede iniciar un viaje para un usuario desactivado',
+        error: 'User inactive',
       });
       return;
     }
 
-    const trip = await Trip.create({
-      deliveryId,
-      startTime: new Date(),
-      status: 'active',
-      mileage: 0,
-      duration: 0,
-      averageSpeed: 0,
-      realTimeMetrics: JSON.stringify({
-        currentSpeed: 0,
-        averageSpeed: 0,
-        maxSpeed: 0,
-        totalDistance: 0,
-        totalTime: 0,
-        validLocations: 0,
-      }),
+    const { trip, initialLocationCreated } = await sequelize.transaction(async (transaction) => {
+      const existingTrip = await Trip.findOne({
+        where: { deliveryId, status: 'active' },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (existingTrip) {
+        throw Object.assign(new Error('Active trip exists'), { name: 'ActiveTripExists' });
+      }
+
+      const createdTrip = await Trip.create(
+        {
+          deliveryId,
+          startTime: new Date(),
+          status: 'active',
+          mileage: 0,
+          duration: 0,
+          averageSpeed: 0,
+          realTimeMetrics: JSON.stringify({
+            currentSpeed: 0,
+            averageSpeed: 0,
+            maxSpeed: 0,
+            totalDistance: 0,
+            totalTime: 0,
+            validLocations: 0,
+          }),
+        },
+        { transaction }
+      );
+
+      let createdLoc = false;
+      if (
+        typeof latitude === 'number' &&
+        typeof longitude === 'number' &&
+        Number.isFinite(latitude) &&
+        Number.isFinite(longitude) &&
+        isValidCoordinate(latitude, longitude)
+      ) {
+        await Location.create(
+          {
+            tripId: (createdTrip as any).id,
+            latitude,
+            longitude,
+            accuracy,
+            timestamp: new Date(),
+          },
+          { transaction }
+        );
+        createdLoc = true;
+      }
+
+      return { trip: createdTrip, initialLocationCreated: createdLoc };
     });
 
-    if (
-      typeof latitude === 'number' &&
-      typeof longitude === 'number' &&
-      Number.isFinite(latitude) &&
-      Number.isFinite(longitude) &&
-      isValidCoordinate(latitude, longitude)
-    ) {
-      await Location.create({
-        tripId: (trip as any).id,
-        latitude,
-        longitude,
-        accuracy,
-        timestamp: new Date(),
-      });
-      await trip.save();
+    if (initialLocationCreated) {
+      (trip as any).totalLocations = 1;
     }
 
     markDeliverySeen(deliveryId);
@@ -263,7 +284,7 @@ export const startDeliveryTrip = async (
       data: toTripDTO(trip),
     });
   } catch (error: any) {
-    if (error?.name === 'SequelizeUniqueConstraintError') {
+    if (error?.name === 'SequelizeUniqueConstraintError' || error?.name === 'ActiveTripExists') {
       res.status(400).json({
         success: false,
         message: 'Ya hay un viaje activo para este delivery',
@@ -551,18 +572,22 @@ export const updateMetrics = async (
       return;
     }
     const body = req.body;
+    const safeNonNeg = (v: unknown): number => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
     const metrics: UpdateMetricsRequest = {
-      currentSpeed: Number(body.currentSpeed) || 0,
-      averageSpeed: Number(body.averageSpeed) || 0,
-      maxSpeed: Number(body.maxSpeed) || 0,
+      currentSpeed: safeNonNeg(body.currentSpeed),
+      averageSpeed: safeNonNeg(body.averageSpeed),
+      maxSpeed: safeNonNeg(body.maxSpeed),
       totalDistance:
         body.totalDistance != null
-          ? Number(body.totalDistance) || 0
+          ? safeNonNeg(body.totalDistance)
           : body.totalDistanceM != null
-            ? (Number(body.totalDistanceM) || 0) / 1000
+            ? safeNonNeg(body.totalDistanceM) / 1000
             : 0,
-      totalTime: Number(body.totalTime) || 0,
-      validLocations: Number(body.validLocations) || 0,
+      totalTime: safeNonNeg(body.totalTime),
+      validLocations: Math.floor(safeNonNeg(body.validLocations)),
     };
 
     const mergedMetrics = await sequelize.transaction(async (transaction) => {
@@ -638,6 +663,10 @@ export const handleInactivityAlert = async (
 ): Promise<void> => {
   try {
     const { id: deliveryId } = req.params;
+    if (!isValidUuid(deliveryId)) {
+      res.status(400).json({ success: false, message: 'ID de delivery inválido', error: 'Invalid UUID' });
+      return;
+    }
     const { lastLocation, minutesInactive, reason } = req.body;
 
     console.warn(`🚨 Inactivity Alert - Delivery ${deliveryId}:`, {
@@ -680,6 +709,10 @@ export const getDeliveryHistory = async (
 ): Promise<void> => {
   try {
     const { id: deliveryId } = req.params;
+    if (!isValidUuid(deliveryId)) {
+      res.status(400).json({ success: false, message: 'ID de delivery inválido', error: 'Invalid UUID' });
+      return;
+    }
     const { limit = 50, offset = 0 } = req.query;
 
     const trips = await Trip.findAll({
@@ -718,6 +751,10 @@ export const getDeliveryDestinationTimeline = async (
 ): Promise<void> => {
   try {
     const { id: deliveryId } = req.params;
+    if (!isValidUuid(deliveryId)) {
+      res.status(400).json({ success: false, message: 'ID de delivery inválido', error: 'Invalid UUID' });
+      return;
+    }
     const destinations = getDeliveryDestinationHistory(deliveryId);
 
     res.json({
@@ -790,6 +827,12 @@ export const getMyActiveTrip = async (
     const trip = await Trip.findOne({
       where: { deliveryId: req.user.id, status: 'active' },
     });
+
+    if (trip) {
+      (trip as any).totalLocations = await Location.count({
+        where: { tripId: (trip as any).id },
+      });
+    }
 
     res.json({
       success: true,

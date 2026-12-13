@@ -91,6 +91,7 @@ class SocketService {
       io.OptionBuilder()
           .setTransports(['websocket', 'polling'])
           .setAuth({'token': token})
+          .enableForceNew()
           .enableReconnection()
           .setReconnectionDelay(1000)
           .setReconnectionDelayMax(5000)
@@ -99,6 +100,7 @@ class SocketService {
           .build(),
     );
 
+    _applyAuth();
     _registerHandlers();
     _socket!.connect();
   }

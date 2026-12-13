@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:go_router/go_router.dart';
 import 'config/routes.dart';
 import 'config/theme.dart';
 import 'bloc/auth/auth_bloc.dart';
@@ -43,30 +44,33 @@ class BostonTrackerApp extends StatefulWidget {
 
 class _BostonTrackerAppState extends State<BostonTrackerApp> {
   late final AuthBloc _authBloc;
+  late final GoRouter _router;
 
   @override
   void initState() {
     super.initState();
     _authBloc = AuthBloc(widget.apiService, widget.storageService);
+    _router = AppRouter.createRouter(_authBloc);
     _authBloc.add(AppStarted());
   }
 
   @override
   void dispose() {
+    _router.dispose();
     _authBloc.close();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return BlocProvider(
-      create: (_) => _authBloc,
+    return BlocProvider.value(
+      value: _authBloc,
       child: MaterialApp.router(
         title: 'Boston Tracker',
         debugShowCheckedModeBanner: false,
         theme: AppTheme.lightTheme,
         darkTheme: AppTheme.darkTheme,
-        routerConfig: AppRouter.createRouter(_authBloc),
+        routerConfig: _router,
       ),
     );
   }

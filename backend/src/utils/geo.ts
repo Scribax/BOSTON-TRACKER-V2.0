@@ -121,8 +121,6 @@ export const filterGPSNoise = (
         if (speedKmh <= maxSpeedKmh) {
           filtered.push(current);
         }
-      } else {
-        filtered.push(current);
       }
     }
   }

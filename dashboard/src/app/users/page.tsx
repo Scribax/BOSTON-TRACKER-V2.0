@@ -11,6 +11,7 @@ export default function UsersPage() {
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [form, setForm] = useState({ name: '', employeeId: '', email: '', password: '', role: 'delivery', phone: '' });
 
   useEffect(() => {
@@ -32,12 +33,14 @@ export default function UsersPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     try {
       const payload: Record<string, any> = {
         name: form.name.trim(),
         employeeId: form.employeeId.trim(),
         role: form.role,
-        email: form.email.trim(),
+        email: form.role === 'admin' ? form.email.trim() : '',
         phone: form.phone.trim(),
       };
       if (form.password) {
@@ -55,6 +58,8 @@ export default function UsersPage() {
       fetchUsers();
     } catch (err: any) {
       alert(err.response?.data?.message || 'Error guardando usuario');
+    } finally {
+      setSubmitting(false);
     }
   };
 

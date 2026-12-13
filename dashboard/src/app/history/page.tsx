@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import DashboardLayout from '@/components/DashboardLayout';
 import api from '@/lib/api';
@@ -20,6 +20,7 @@ export default function HistoryPage() {
   const [loadingRoute, setLoadingRoute] = useState(false);
   const [selectedTripIds, setSelectedTripIds] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
+  const routeRequestIdRef = useRef(0);
 
   useEffect(() => {
     fetchTrips();
@@ -58,16 +59,30 @@ export default function HistoryPage() {
     });
   }, [trips, filterDelivery, filterDateFrom, filterDateTo, hideShort]);
 
+  useEffect(() => {
+    const visibleIds = new Set(filtered.map((t) => t.id));
+    setSelectedTripIds((prev) => {
+      const next = prev.filter((id) => visibleIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [filtered]);
+
   const openRoute = async (trip: Trip) => {
+    const reqId = ++routeRequestIdRef.current;
     setSelectedTrip(trip);
+    setRouteLocations([]);
     setLoadingRoute(true);
     try {
       const res = await api.get(`/trips/details/${trip.id}`);
+      if (routeRequestIdRef.current !== reqId) return;
       setRouteLocations(res.data?.data?.locations || []);
     } catch {
+      if (routeRequestIdRef.current !== reqId) return;
       setRouteLocations([]);
     } finally {
-      setLoadingRoute(false);
+      if (routeRequestIdRef.current === reqId) {
+        setLoadingRoute(false);
+      }
     }
   };
 
@@ -106,7 +121,12 @@ export default function HistoryPage() {
       t.averageSpeed?.toFixed(0) || '0',
       t.maxSpeed?.toFixed(0) || '0',
     ]);
-    const csv = [headers, ...rows].map((r) => r.map((v) => `"${v}"`).join(',')).join('\n');
+    const escapeCsvCell = (value: unknown) => {
+      const str = String(value ?? '');
+      const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const csv = '\uFEFF' + [headers, ...rows].map((r) => r.map(escapeCsvCell).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

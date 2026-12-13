@@ -63,7 +63,7 @@ export default function TripRouteMap({ locations }: TripRouteMapProps) {
       .bindPopup('Fin');
 
     // Fit map to route
-    mapRef.current.fitBounds(polyline.getBounds(), { padding: [30, 30] });
+    mapRef.current.fitBounds(polyline.getBounds(), { padding: [30, 30], maxZoom: 16 });
 
     return () => {
       mapRef.current?.remove();

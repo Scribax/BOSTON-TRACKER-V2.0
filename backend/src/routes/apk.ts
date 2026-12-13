@@ -58,7 +58,19 @@ router.get('/info', authenticate, authorize('admin'), async (
 // UPLOAD APK
 // ==========================================
 
-router.post('/upload', authenticate, authorize('admin'), upload.single('apk'), async (
+router.post('/upload', authenticate, authorize('admin'), (req: any, res: Response, next: any) => {
+  upload.single('apk')(req, res, (err: any) => {
+    if (err) {
+      const isTooLarge = err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE';
+      res.status(isTooLarge ? 413 : 400).json({
+        success: false,
+        message: isTooLarge ? 'El archivo APK supera el límite de 200 MB' : 'Error en la subida del archivo',
+      });
+      return;
+    }
+    next();
+  });
+}, async (
   req: any,
   res: Response
 ): Promise<void> => {
@@ -69,10 +81,13 @@ router.post('/upload', authenticate, authorize('admin'), upload.single('apk'), a
       return;
     }
 
-    const fd = fs.openSync(tempPath, 'r');
     const header = Buffer.alloc(2);
-    fs.readSync(fd, header, 0, 2, 0);
-    fs.closeSync(fd);
+    const fd = fs.openSync(tempPath, 'r');
+    try {
+      fs.readSync(fd, header, 0, 2, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
     if (header[0] !== 0x50 || header[1] !== 0x4b) {
       fs.unlinkSync(tempPath);
       res.status(400).json({ success: false, message: 'El archivo no es un APK válido' });
@@ -127,7 +142,7 @@ router.post('/send-whatsapp', authenticate, authorize('admin'), async (
   try {
     const { phoneNumber, deliveryName, customMessage } = req.body;
 
-    if (!phoneNumber) {
+    if (!phoneNumber || typeof phoneNumber !== 'string') {
       res.status(400).json({
         success: false,
         message: 'Número de teléfono es requerido',
@@ -135,7 +150,14 @@ router.post('/send-whatsapp', authenticate, authorize('admin'), async (
       return;
     }
 
-    const cleanPhone = phoneNumber.replace(/[^\d+]/g, '');
+    const cleanPhone = phoneNumber.replace(/\D/g, '');
+    if (!cleanPhone) {
+      res.status(400).json({
+        success: false,
+        message: 'Número de teléfono inválido',
+      });
+      return;
+    }
     const apkUrl = `${req.protocol}://${req.get('host')}/api/apk/download/latest`;
 
     const message = customMessage || `Hola ${deliveryName || ''}! Descarga la app BOSTON Tracker: ${apkUrl}`;

@@ -205,7 +205,7 @@ export default function ApkPage() {
 
         {loading ? (
           <div className="flex items-center justify-center py-20">
-            <div className="w-8 h-8 border-3 border-red-600 border-t-transparent rounded-full animate-spin" />
+            <div className="w-8 h-8 border-2 border-red-600 border-t-transparent rounded-full animate-spin" />
           </div>
         ) : versions.length === 0 ? (
           <div className="text-center py-20">

@@ -430,6 +430,10 @@ class DeliveryTaskHandler extends TaskHandler {
       final mainIsAlive =
           _mainHeartbeatMs > 0 && (nowMs - _mainHeartbeatMs) < 12000;
       if (!mainIsAlive) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('lastDestination', jsonEncode(destMap));
+        } catch (_) {}
         await _showDestinationNotification(destMap);
       }
       FlutterForegroundTask.sendDataToMain({
@@ -505,8 +509,11 @@ class DeliveryTaskHandler extends TaskHandler {
         ).timeout(const Duration(seconds: 9));
         await _sendBackgroundPosition(pos);
       } catch (_) {
-        // Fallback: if GPS cannot lock inside a building, send heartbeat with last known position if recent
-        if (_lastBgPosition != null && sendStale) {
+        // Fallback: if GPS cannot lock inside a building, send heartbeat with last known position if recent (< 5 min)
+        if (_lastBgPosition != null &&
+            sendStale &&
+            DateTime.now().difference(_lastBgPosition!.timestamp).inMinutes <
+                5) {
           await _sendBackgroundPosition(_lastBgPosition!, useNowTimestamp: true);
         }
       }
@@ -577,6 +584,7 @@ class DeliveryTaskHandler extends TaskHandler {
     };
 
     try {
+      await _flushBgOfflineQueue();
       await _postLocationWithAuthRetry(payload);
     } on DioException catch (e) {
       if (e.response?.statusCode == 404) {
@@ -585,11 +593,67 @@ class DeliveryTaskHandler extends TaskHandler {
         await FlutterForegroundTask.saveData(
             key: DeliveryForegroundService.keyTrackingActive, value: false);
         await _stopBackgroundGpsStream();
-        await DeliveryForegroundService.update(
-          title: 'Boston Tracker activo',
-          text: 'Viaje finalizado',
-        );
+        await _clearBgOfflineQueue();
+        await DeliveryForegroundService.stop();
         FlutterForegroundTask.sendDataToMain({'type': 'tripStoppedRemote'});
+      } else {
+        await _bufferBgOfflineLocation(payload);
+      }
+    } catch (_) {
+      await _bufferBgOfflineLocation(payload);
+    }
+  }
+
+  static const String _bgOfflineQueueKey = 'fg_offline_location_queue';
+
+  Future<void> _bufferBgOfflineLocation(Map<String, dynamic> payload) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_bgOfflineQueueKey);
+      final List<Map<String, dynamic>> queue = raw != null
+          ? (jsonDecode(raw) as List)
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .toList()
+          : [];
+      if (queue.length >= 500) queue.removeAt(0);
+      queue.add(payload);
+      await prefs.setString(_bgOfflineQueueKey, jsonEncode(queue));
+    } catch (_) {}
+  }
+
+  Future<void> _clearBgOfflineQueue() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_bgOfflineQueueKey);
+    } catch (_) {}
+  }
+
+  Future<void> _flushBgOfflineQueue() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_bgOfflineQueueKey);
+      if (raw == null || raw.isEmpty) return;
+      final List<Map<String, dynamic>> queue = (jsonDecode(raw) as List)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      while (queue.isNotEmpty && _trackingActive) {
+        try {
+          await _postLocationWithAuthRetry(queue.first);
+          queue.removeAt(0);
+        } on DioException catch (e) {
+          if (e.response?.statusCode == 404) {
+            await _clearBgOfflineQueue();
+            rethrow;
+          }
+          break;
+        } catch (_) {
+          break;
+        }
+      }
+      if (queue.isEmpty) {
+        await prefs.remove(_bgOfflineQueueKey);
+      } else {
+        await prefs.setString(_bgOfflineQueueKey, jsonEncode(queue));
       }
     } catch (_) {}
   }

@@ -193,9 +193,16 @@ router.delete('/details/:id', authenticate, authorize('admin'), async (
       return;
     }
 
-    const trip = await Trip.findByPk(id);
+    const result = await sequelize.transaction(async (transaction) => {
+      const trip = await Trip.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE });
+      if (!trip) return 'not_found' as const;
+      if ((trip as any).status === 'active') return 'active' as const;
+      await Location.destroy({ where: { tripId: id }, transaction });
+      await trip.destroy({ transaction });
+      return 'deleted' as const;
+    });
 
-    if (!trip) {
+    if (result === 'not_found') {
       res.status(404).json({
         success: false,
         message: 'Viaje no encontrado',
@@ -204,7 +211,7 @@ router.delete('/details/:id', authenticate, authorize('admin'), async (
       return;
     }
 
-    if ((trip as any).status === 'active') {
+    if (result === 'active') {
       res.status(400).json({
         success: false,
         message: 'No se puede eliminar un viaje activo',
@@ -212,10 +219,6 @@ router.delete('/details/:id', authenticate, authorize('admin'), async (
       });
       return;
     }
-
-    // Delete associated locations first
-    await Location.destroy({ where: { tripId: id } });
-    await trip.destroy();
 
     res.json({
       success: true,
@@ -251,9 +254,25 @@ router.delete('/history/bulk-delete', authenticate, authorize('admin'), async (
       return;
     }
 
-    const trips = await Trip.findAll({ where: { id: ids } });
-    const activeTrips = trips.filter((trip) => (trip as any).status === 'active');
-    if (activeTrips.length > 0) {
+    const bulkResult = await sequelize.transaction(async (transaction) => {
+      const trips = await Trip.findAll({
+        where: { id: ids },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      const activeTrips = trips.filter((trip) => (trip as any).status === 'active');
+      if (activeTrips.length > 0) {
+        return { error: 'active' as const, deleted: 0 };
+      }
+      const tripIds = trips.map((t) => (t as any).id as string);
+      if (tripIds.length > 0) {
+        await Location.destroy({ where: { tripId: tripIds }, transaction });
+        await Trip.destroy({ where: { id: tripIds }, transaction });
+      }
+      return { error: null, deleted: tripIds.length };
+    });
+
+    if (bulkResult.error === 'active') {
       res.status(400).json({
         success: false,
         message: 'No se pueden eliminar viajes activos',
@@ -262,15 +281,10 @@ router.delete('/history/bulk-delete', authenticate, authorize('admin'), async (
       return;
     }
 
-    for (const trip of trips) {
-      await Location.destroy({ where: { tripId: (trip as any).id } });
-      await trip.destroy();
-    }
-
     res.json({
       success: true,
       message: 'Viajes eliminados exitosamente',
-      data: { deleted: trips.length },
+      data: { deleted: bulkResult.deleted },
     });
   } catch (error) {
     console.error('Bulk delete trips error:', error);

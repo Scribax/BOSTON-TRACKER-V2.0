@@ -20,20 +20,26 @@ function playBeep() {
     if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
       sharedAudioCtx = new AudioCtx();
     }
-    if (sharedAudioCtx.state === 'suspended') {
-      void sharedAudioCtx.resume();
-    }
     const ctx = sharedAudioCtx;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.frequency.value = 880;
-    osc.type = 'sine';
-    gain.gain.setValueAtTime(0.3, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
-    osc.start(ctx.currentTime);
-    osc.stop(ctx.currentTime + 0.4);
+    const startOsc = () => {
+      try {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.frequency.value = 880;
+        osc.type = 'sine';
+        gain.gain.setValueAtTime(0.3, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
+        osc.start(ctx.currentTime);
+        osc.stop(ctx.currentTime + 0.4);
+      } catch {}
+    };
+    if (ctx.state === 'suspended') {
+      ctx.resume().then(startOsc).catch(() => {});
+    } else {
+      startOsc();
+    }
   } catch {}
 }
 
@@ -89,6 +95,28 @@ export default function TrackingPage() {
               ? { ...nextLoc, batteryLevel: existing.location.batteryLevel }
               : nextLoc;
 
+          const existingDestTs = existing.lastDestination?.assignedAt
+            ? new Date(existing.lastDestination.assignedAt).getTime()
+            : 0;
+          const polledDestTs = d.lastDestination?.assignedAt
+            ? new Date(d.lastDestination.assignedAt).getTime()
+            : 0;
+          let mergedLastDest = d.lastDestination;
+          if (existing.lastDestination && existingDestTs > polledDestTs) {
+            mergedLastDest = existing.lastDestination;
+          } else if (
+            existing.lastDestination &&
+            d.lastDestination &&
+            existing.lastDestination.assignedAt === d.lastDestination.assignedAt &&
+            existing.lastDestination.acknowledgedAt &&
+            !d.lastDestination.acknowledgedAt
+          ) {
+            mergedLastDest = {
+              ...d.lastDestination,
+              acknowledgedAt: existing.lastDestination.acknowledgedAt,
+            };
+          }
+
           return {
             ...d,
             location: normalizedLoc,
@@ -98,6 +126,7 @@ export default function TrackingPage() {
               : d.totalLocations,
             lastSeenAt: keepExistingSeen ? existing.lastSeenAt : d.lastSeenAt,
             isOnline: keepExistingSeen ? existing.isOnline : d.isOnline,
+            lastDestination: mergedLastDest,
           };
         })
       );
@@ -146,12 +175,16 @@ export default function TrackingPage() {
         location: null,
         metrics: null,
       };
+      let isNew = false;
       setDeliveries((prev) => {
         const exists = prev.find((d) => d.id === newDelivery.id);
         if (exists) return prev;
-        playBeep();
+        isNew = true;
         return [...prev, newDelivery];
       });
+      if (isNew) {
+        playBeep();
+      }
     };
 
     const onTripStopped = (data: any) => {
@@ -165,28 +198,46 @@ export default function TrackingPage() {
     };
 
     const onLocationUpdate = (data: any) => {
-      const loc = {
-        deliveryId: data.deliveryId,
-        latitude: data.currentLocation?.latitude ?? data.latitude,
-        longitude: data.currentLocation?.longitude ?? data.longitude,
-        accuracy: data.currentLocation?.accuracy ?? data.accuracy ?? 0,
-        speed: data.speed ?? 0,
-        heading: data.heading ?? 0,
-        batteryLevel: data.batteryLevel ?? null,
-        timestamp: data.currentLocation?.timestamp ?? data.timestamp ?? new Date().toISOString(),
-      };
+      const lat = data.currentLocation?.latitude ?? data.latitude;
+      const lng = data.currentLocation?.longitude ?? data.longitude;
+      if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return;
+      }
+      const incomingTimestamp =
+        data.currentLocation?.timestamp ?? data.timestamp ?? new Date().toISOString();
       setDeliveries((prev) =>
         prev.map((d) => {
           if (d.id !== data.deliveryId) return d;
           const existingTs = d.location?.timestamp ? new Date(d.location.timestamp).getTime() : 0;
-          const incomingTs = new Date(loc.timestamp).getTime();
+          const incomingTs = new Date(incomingTimestamp).getTime();
           const shouldMoveMarker = !d.location || Number.isNaN(incomingTs) || incomingTs >= existingTs;
+          const nextLoc = {
+            deliveryId: data.deliveryId,
+            latitude: lat,
+            longitude: lng,
+            accuracy: data.currentLocation?.accuracy ?? data.accuracy ?? 0,
+            speed: data.speed ?? 0,
+            heading: data.heading ?? 0,
+            batteryLevel: data.batteryLevel ?? d.location?.batteryLevel ?? null,
+            timestamp: incomingTimestamp,
+          };
+          const existingSeenTs = d.lastSeenAt ? new Date(d.lastSeenAt).getTime() : 0;
+          const incomingSeenStr = data.lastSeenAt || incomingTimestamp;
+          const incomingSeenTs = new Date(incomingSeenStr).getTime();
+          const nextLastSeenAt =
+            !Number.isNaN(incomingSeenTs) && incomingSeenTs >= existingSeenTs
+              ? incomingSeenStr
+              : d.lastSeenAt || incomingSeenStr;
+          const nextMileage =
+            typeof data.mileage === 'number' && Number.isFinite(data.mileage) && data.mileage > 0
+              ? data.mileage
+              : d.mileage;
           return {
             ...d,
-            location: shouldMoveMarker ? loc : d.location,
-            mileage: data.mileage ?? d.mileage,
+            location: shouldMoveMarker ? nextLoc : d.location,
+            mileage: nextMileage,
             totalLocations: data.totalLocations ?? (d.totalLocations ?? 0) + 1,
-            lastSeenAt: data.lastSeenAt || loc.timestamp,
+            lastSeenAt: nextLastSeenAt,
             isOnline: true,
           };
         })
@@ -289,32 +340,30 @@ export default function TrackingPage() {
       return;
     }
     const assignedAt = new Date().toISOString();
-    socket.emit('deliveryDestination', {
+    const destPayload: DeliveryDestination = {
       deliveryId,
       deliveryName: delivery.name,
       latitude: menuPoint.latitude,
       longitude: menuPoint.longitude,
       label: `Destino para ${delivery.name}`,
       assignedAt,
-    });
+    };
+    socket.emit('deliveryDestination', destPayload);
     setDeliveries((prev) =>
       prev.map((d) =>
         d.id === deliveryId
           ? {
               ...d,
-              lastDestination: {
-                deliveryId,
-                deliveryName: delivery.name,
-                latitude: menuPoint.latitude,
-                longitude: menuPoint.longitude,
-                label: `Destino para ${delivery.name}`,
-                assignedAt,
-              },
+              lastDestination: destPayload,
+              destinationHistory: [destPayload, ...(d.destinationHistory || []).filter((h) => h.assignedAt !== assignedAt)].slice(0, 20),
             }
           : d
       )
     );
-    void fetchDestinationTimeline(deliveryId);
+    setDestinationTimeline((prev) => ({
+      ...prev,
+      [deliveryId]: [destPayload, ...(prev[deliveryId] || []).filter((h) => h.assignedAt !== assignedAt)].slice(0, 20),
+    }));
     setMenuPoint(null);
   };
 

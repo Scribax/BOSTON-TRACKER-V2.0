@@ -249,12 +249,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _handleRemoteTripStopped(Map<String, dynamic> data) {
     _locationService.stopTracking();
+    _locationService.clearOfflineQueue();
     _tripPollingTimer?.cancel();
     _clockTimer?.cancel();
-    DeliveryForegroundService.update(
-      title: 'Boston Tracker activo',
-      text: 'Esperando viaje y destinos',
-    );
+    DeliveryForegroundService.stop();
     _showTripStoppedDialog(data);
   }
 
@@ -302,8 +300,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _forceLogout(String reason) async {
     _locationService.stopTracking();
+    _locationService.clearOfflineQueue();
     _tripPollingTimer?.cancel();
     _clockTimer?.cancel();
+    _socketService.disconnect();
     await DeliveryForegroundService.clearState();
     await DeliveryForegroundService.stop();
     if (!mounted) return;
@@ -568,12 +568,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     String? deliveryName,
     double initialDistanceKm = 0.0,
     DateTime? initialStartTime,
+    int initialValidLocations = 0,
   }) {
     _metricsSubscription?.cancel();
     _locationService.startTracking(
       deliveryName: deliveryName,
       initialDistanceKm: initialDistanceKm,
       initialStartTime: initialStartTime,
+      initialValidLocations: initialValidLocations,
     );
     DeliveryForegroundService.start(
       title: 'Boston Tracker — En ruta',

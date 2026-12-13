@@ -34,9 +34,12 @@ async function refreshAndReconnectSocket() {
   if (!socket || refreshingSocketAuth) return;
   refreshingSocketAuth = true;
   try {
-    if (await refreshAuthSession()) {
-      setSocketAuthFromCookie();
-      socket.connect();
+    const refreshed = await refreshAuthSession();
+    if (!refreshed && !Cookies.get('token')) {
+      disconnectSocket();
+      if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+        window.location.href = '/login';
+      }
     }
   } finally {
     refreshingSocketAuth = false;
@@ -71,7 +74,9 @@ export function getSocket(): Socket {
 
     socket.on('connect_error', (err) => {
       console.error('❌ Socket connection error:', err.message);
-      void refreshAndReconnectSocket();
+      if (err.message?.startsWith('Unauthorized')) {
+        void refreshAndReconnectSocket();
+      }
     });
 
     socket.on('disconnect', (reason) => {

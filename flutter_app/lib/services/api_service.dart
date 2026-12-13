@@ -87,7 +87,10 @@ class ApiService {
             handler.next(retryError);
             return;
           }
-        } catch (_) {}
+        } catch (_) {
+          handler.next(error);
+          return;
+        }
       }
 
       // Only force logout when auth itself is rejected, not on transient network drop.

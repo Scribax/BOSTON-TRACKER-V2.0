@@ -12,6 +12,7 @@ class Trip extends Equatable {
   final double averageSpeed;
   final double? currentSpeed;
   final double? maxSpeed;
+  final int totalLocations;
   final Map<String, dynamic>? realTimeMetrics;
   final List<LocationPoint>? locations;
   final String? notes;
@@ -28,6 +29,7 @@ class Trip extends Equatable {
     this.averageSpeed = 0.0,
     this.currentSpeed,
     this.maxSpeed,
+    this.totalLocations = 0,
     this.realTimeMetrics,
     this.locations,
     this.notes,
@@ -46,6 +48,7 @@ class Trip extends Equatable {
       averageSpeed: (json['averageSpeed'] ?? 0.0).toDouble(),
       currentSpeed: json['currentSpeed']?.toDouble(),
       maxSpeed: json['maxSpeed']?.toDouble(),
+      totalLocations: (json['totalLocations'] as num?)?.toInt() ?? 0,
       realTimeMetrics: json['realTimeMetrics'],
       locations: json['locations'] != null
           ? (json['locations'] as List)
@@ -69,6 +72,7 @@ class Trip extends Equatable {
       'averageSpeed': averageSpeed,
       'currentSpeed': currentSpeed,
       'maxSpeed': maxSpeed,
+      'totalLocations': totalLocations,
       'realTimeMetrics': realTimeMetrics,
       'locations': locations?.map((e) => e.toJson()).toList(),
       'notes': notes,
@@ -114,6 +118,7 @@ class Trip extends Equatable {
         averageSpeed,
         currentSpeed,
         maxSpeed,
+        totalLocations,
         realTimeMetrics,
         locations,
         notes,

@@ -72,6 +72,7 @@ class LocationService {
   String? _activeDeliveryName;
   bool _isTracking = false;
   bool _isFlushing = false;
+  bool _isSendingLive = false;
   bool _useLocationManagerFallback = false;
   int _consecutiveStalls = 0;
 
@@ -222,6 +223,11 @@ class LocationService {
       _logger.i('LocationService stopped');
     }
     _setTrackingState(false);
+  }
+
+  Future<void> clearOfflineQueue() async {
+    _offlineQueue.clear();
+    await _storage.clearOfflineLocationQueue();
   }
 
   void flushQueue() {
@@ -402,7 +408,8 @@ class LocationService {
     }
 
     speedKmh = p.speed > 0 ? p.speed * 3.6 : speedKmh;
-    if (speedKmh > _maxSpeed && speedKmh <= 150) _maxSpeed = speedKmh;
+    if (speedKmh > 150) speedKmh = 0.0;
+    if (speedKmh > _maxSpeed) _maxSpeed = speedKmh;
 
     if (!isStationary) {
       _speedSamples.add(speedKmh);
@@ -451,13 +458,14 @@ class LocationService {
       'timestamp': capturedAt.toIso8601String(),
     };
 
-    // Preserve chronological order: if a queue/flush is active, append directly and flush sequentially
-    if (_offlineQueue.isNotEmpty || _isFlushing) {
+    // Preserve chronological order: if a queue/flush or live POST is active, append directly and flush sequentially
+    if (_offlineQueue.isNotEmpty || _isFlushing || _isSendingLive) {
       _bufferOfflineLocation(locationPayload);
       _flushPendingOfflineLocations();
       return;
     }
 
+    _isSendingLive = true;
     _apiService
         .updateLocation(
       latitude: p.latitude,
@@ -469,6 +477,7 @@ class LocationService {
       capturedAt: capturedAt,
     )
         .then((res) {
+      _isSendingLive = false;
       if (res.success) {
         if (_offlineQueue.isNotEmpty) {
           _flushPendingOfflineLocations();
@@ -485,6 +494,7 @@ class LocationService {
         _bufferOfflineLocation(locationPayload);
       }
     }).catchError((e) {
+      _isSendingLive = false;
       _logger.w('Location HTTP send error, queuing: $e');
       _bufferOfflineLocation(locationPayload);
       return null;

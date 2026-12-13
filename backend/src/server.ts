@@ -22,6 +22,7 @@ import tripRoutes from './routes/trips';
 import apkRoutes from './routes/apk';
 import { markDeliverySeen } from './utils/connectionState';
 import { isValidCoordinate } from './utils/geo';
+import { isValidUuid } from './utils/validation';
 import type {
   ApiResponse,
   AuthenticatedRequest,
@@ -120,7 +121,10 @@ io.use(async (socket, next) => {
   }
 
   try {
-    const decoded = jwt.verify(token, getJwtSecret()) as { id: string; role?: string };
+    const decoded = jwt.verify(token, getJwtSecret()) as { id: string; role?: string; type?: string };
+    if (decoded.type === 'refresh') {
+      return next(new Error('Unauthorized: refresh token not allowed'));
+    }
     const user = await User.findByPk(decoded.id, {
       attributes: ['id', 'role', 'isActive'],
     });
@@ -204,9 +208,7 @@ io.on('connection', (socket) => {
           accuracy: data.accuracy,
           timestamp: new Date(data.timestamp || Date.now()),
         },
-        mileage: 0,
-        duration: 0,
-      });
+      } as any);
     } catch (error) {
       console.error('Error handling location update:', error);
     }
@@ -218,14 +220,29 @@ io.on('connection', (socket) => {
         console.warn(`⚠️ Non-admin tried to send destination: ${socket.id}`);
         return;
       }
+      if (
+        !data ||
+        !isValidUuid(data.deliveryId) ||
+        typeof data.latitude !== 'number' ||
+        typeof data.longitude !== 'number' ||
+        !isValidCoordinate(data.latitude, data.longitude)
+      ) {
+        console.warn(`⚠️ Invalid deliveryDestination payload from ${socket.id}`);
+        return;
+      }
+      const normalizedData: DeliveryDestinationPayload = {
+        ...data,
+        assignedAt: data.assignedAt || new Date().toISOString(),
+      };
       console.log('📍 deliveryDestination received from admin', {
         socketId: socket.id,
         userId: socket.data.userId,
-        data,
+        data: normalizedData,
       });
-      const roomName = `delivery-${data.deliveryId}`;
-      const stored = storeDeliveryDestination(data.deliveryId, data);
+      const roomName = `delivery-${normalizedData.deliveryId}`;
+      const stored = storeDeliveryDestination(normalizedData.deliveryId, normalizedData);
       io.to(roomName).emit('deliveryDestination', stored);
+      io.to('admins').emit('deliveryDestination', stored);
       console.log(`📍 Destination sent to ${roomName}:`, stored);
     } catch (error) {
       console.error('Error handling delivery destination:', error);

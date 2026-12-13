@@ -30,7 +30,15 @@ export const authenticate = async (
       return;
     }
 
-    const decoded = jwt.verify(token, getJwtSecret()) as { id: string };
+    const decoded = jwt.verify(token, getJwtSecret()) as { id: string; type?: string };
+    if (decoded.type === 'refresh') {
+      res.status(401).json({
+        success: false,
+        message: 'Token no válido para esta operación',
+        error: 'Refresh token not allowed',
+      });
+      return;
+    }
     const user = await User.findByPk(decoded.id);
 
     if (!user) {

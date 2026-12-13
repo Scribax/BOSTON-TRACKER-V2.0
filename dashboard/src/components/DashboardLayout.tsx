@@ -29,11 +29,13 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [user, setUser] = useState<any>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [socketConnected, setSocketConnected] = useState(false);
 
   useEffect(() => {
     const token = Cookies.get('token');
     if (!token) {
+      disconnectSocket();
       router.push('/login');
       return;
     }
@@ -43,10 +45,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         setUser(JSON.parse(userData));
       } catch {
         clearSession();
+        disconnectSocket();
         router.push('/login');
         return;
       }
     }
+    setAuthChecked(true);
 
     const socket = getSocket();
     setSocketConnected(socket.connected);
@@ -70,6 +74,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     disconnectSocket();
     router.push('/login');
   };
+
+  if (!authChecked) {
+    return null;
+  }
 
   return (
     <div className="h-screen flex overflow-hidden">

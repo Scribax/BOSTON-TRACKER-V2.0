@@ -63,11 +63,12 @@ export const login = async (
     }
 
     const identifier = (email || employeeId || '').trim();
+    const lowerIdentifier = identifier.toLowerCase();
     const user: User | null = await User.findOne({
       where: {
         [Op.or]: [
-          { email: { [Op.iLike]: identifier } },
-          { employeeId: { [Op.iLike]: identifier } },
+          sequelize.where(sequelize.fn('LOWER', sequelize.col('email')), lowerIdentifier),
+          sequelize.where(sequelize.fn('LOWER', sequelize.col('employeeId')), lowerIdentifier),
         ],
       },
     });
@@ -302,6 +303,24 @@ export const createUser = async (
       return;
     }
 
+    if (role !== 'admin' && role !== 'delivery') {
+      res.status(400).json({
+        success: false,
+        message: 'Rol inválido',
+        error: 'Invalid role',
+      });
+      return;
+    }
+
+    if (typeof password !== 'string' || password.length < 6) {
+      res.status(400).json({
+        success: false,
+        message: 'La contraseña debe tener al menos 6 caracteres',
+        error: 'Password too short',
+      });
+      return;
+    }
+
     if (role === 'admin' && !cleanEmail) {
       res.status(400).json({
         success: false,
@@ -321,7 +340,9 @@ export const createUser = async (
     }
 
     if (cleanEmail) {
-      const existingEmail = await User.findOne({ where: { email: cleanEmail } });
+      const existingEmail = await User.findOne({
+        where: sequelize.where(sequelize.fn('LOWER', sequelize.col('email')), cleanEmail.toLowerCase()),
+      });
       if (existingEmail) {
         res.status(400).json({
           success: false,
@@ -333,7 +354,12 @@ export const createUser = async (
     }
 
     if (cleanEmployeeId) {
-      const existingEmployeeId = await User.findOne({ where: { employeeId: cleanEmployeeId } });
+      const existingEmployeeId = await User.findOne({
+        where: sequelize.where(
+          sequelize.fn('LOWER', sequelize.col('employeeId')),
+          cleanEmployeeId.toLowerCase()
+        ),
+      });
       if (existingEmployeeId) {
         res.status(400).json({
           success: false,
@@ -356,13 +382,29 @@ export const createUser = async (
       message: 'Usuario creado exitosamente',
       data: { user: toUserDTO(user) },
     });
-  } catch (error) {
+  } catch (error: any) {
     console.error('Create user error:', error);
+    if (error?.name === 'SequelizeUniqueConstraintError') {
+      res.status(409).json({
+        success: false,
+        message: 'El email o ID de empleado ya existe',
+        error: 'Duplicate user',
+      });
+      return;
+    }
+    if (error?.name === 'SequelizeValidationError') {
+      res.status(400).json({
+        success: false,
+        message: error.errors?.[0]?.message || 'Datos de usuario inválidos',
+        error: 'Validation error',
+      });
+      return;
+    }
     const errMsg = error instanceof Error ? error.message : String(error);
     res.status(500).json({
       success: false,
-      message: `Error creando usuario: ${errMsg}`,
-      error: errMsg,
+      message: process.env.NODE_ENV === 'production' ? 'Error interno del servidor' : `Error creando usuario: ${errMsg}`,
+      error: process.env.NODE_ENV === 'production' ? undefined : errMsg,
     });
   }
 };
@@ -405,6 +447,24 @@ export const updateUser = async (
     }
 
     const nextRole = role || user.role;
+    if (nextRole !== 'admin' && nextRole !== 'delivery') {
+      res.status(400).json({
+        success: false,
+        message: 'Rol inválido',
+        error: 'Invalid role',
+      });
+      return;
+    }
+
+    if (typeof password === 'string' && password.length > 0 && password.length < 6) {
+      res.status(400).json({
+        success: false,
+        message: 'La contraseña debe tener al menos 6 caracteres',
+        error: 'Password too short',
+      });
+      return;
+    }
+
     const nextEmail = typeof email === 'string' ? email.trim() || null : user.email ?? null;
     const nextEmployeeId =
       typeof employeeId === 'string' ? employeeId.trim() || null : user.employeeId ?? null;
@@ -429,7 +489,12 @@ export const updateUser = async (
 
     if (nextEmail) {
       const existingEmail = await User.findOne({
-        where: { email: nextEmail, id: { [Op.ne]: id } },
+        where: {
+          [Op.and]: [
+            sequelize.where(sequelize.fn('LOWER', sequelize.col('email')), nextEmail.toLowerCase()),
+            { id: { [Op.ne]: id } },
+          ],
+        },
       });
       if (existingEmail) {
         res.status(400).json({
@@ -443,7 +508,15 @@ export const updateUser = async (
 
     if (nextEmployeeId) {
       const existingEmployeeId = await User.findOne({
-        where: { employeeId: nextEmployeeId, id: { [Op.ne]: id } },
+        where: {
+          [Op.and]: [
+            sequelize.where(
+              sequelize.fn('LOWER', sequelize.col('employeeId')),
+              nextEmployeeId.toLowerCase()
+            ),
+            { id: { [Op.ne]: id } },
+          ],
+        },
       });
       if (existingEmployeeId) {
         res.status(400).json({
@@ -506,29 +579,44 @@ const disconnectUserSockets = async (io: SocketIOServer, userId: string): Promis
   }
 };
 
-const stopActiveTrip = async (userId: string, io: SocketIOServer): Promise<void> => {
-  const activeTrip = await Trip.findOne({ where: { deliveryId: userId, status: 'active' } });
-  if (!activeTrip) return;
+const stopActiveTrip = async (
+  userId: string,
+  io: SocketIOServer,
+  deliveryName: string = ''
+): Promise<void> => {
+  const activeTrip = await sequelize.transaction(async (transaction) => {
+    const trip = await Trip.findOne({
+      where: { deliveryId: userId, status: 'active' },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (!trip) return null;
 
-  const locations = await Location.findAll({
-    where: { tripId: (activeTrip as any).id },
-    order: [['timestamp', 'ASC']],
+    const locations = await Location.findAll({
+      where: { tripId: (trip as any).id },
+      order: [['timestamp', 'ASC']],
+      transaction,
+    });
+    const filtered = filterGPSNoise(locations as unknown as Location[]);
+    const finalMileage = calculateTotalDistance(filtered);
+    const finalDuration = trip.getDuration();
+    const finalAvgSpeed = calculateAverageSpeed(filtered, finalDuration);
+
+    (trip as any).endTime = new Date();
+    (trip as any).status = 'completed';
+    (trip as any).mileage = finalMileage;
+    (trip as any).duration = finalDuration;
+    (trip as any).averageSpeed = finalAvgSpeed;
+    await trip.save({ transaction });
+    return trip;
   });
-  const filtered = filterGPSNoise(locations as unknown as Location[]);
-  const finalMileage = calculateTotalDistance(filtered);
-  const finalDuration = activeTrip.getDuration();
-  const finalAvgSpeed = calculateAverageSpeed(filtered, finalDuration);
 
-  (activeTrip as any).endTime = new Date();
-  (activeTrip as any).status = 'completed';
-  (activeTrip as any).mileage = finalMileage;
-  (activeTrip as any).duration = finalDuration;
-  (activeTrip as any).averageSpeed = finalAvgSpeed;
-  await activeTrip.save();
+  if (!activeTrip) return;
 
   io.to('admins').emit('tripCompleted', {
     tripId: (activeTrip as any).id,
     deliveryId: userId,
+    deliveryName,
     endTime: (activeTrip as any).endTime,
     totalMileage: (activeTrip as any).mileage,
     duration: (activeTrip as any).duration,
@@ -538,6 +626,10 @@ const stopActiveTrip = async (userId: string, io: SocketIOServer): Promise<void>
     tripId: (activeTrip as any).id,
     deliveryId: userId,
     endTime: (activeTrip as any).endTime,
+    totalMileage: (activeTrip as any).mileage,
+    duration: (activeTrip as any).duration,
+    stoppedBy: 'admin',
+    message: 'Viaje detenido por administrador',
   });
 
   io.to(`delivery-${userId}`).emit('tripStopped', {
@@ -584,7 +676,11 @@ export const deleteUser = async (
 
     const io = getIO(req);
 
-    await stopActiveTrip(id, io);
+    // Deactivate first so concurrent requests cannot start a new trip or post locations
+    user.isActive = false;
+    await user.save({ validate: false } as any);
+
+    await stopActiveTrip(id, io, user.name);
 
     io.to(`delivery-${id}`).emit('forceLogout', {
       reason: 'Tu cuenta fue eliminada por el administrador.',
@@ -592,17 +688,24 @@ export const deleteUser = async (
     await disconnectUserSockets(io, id);
 
     await sequelize.transaction(async (transaction) => {
+      const lockedUser = await User.findByPk(id, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!lockedUser) return;
+
       const userTrips = await Trip.findAll({
         where: { deliveryId: id },
         attributes: ['id'],
         transaction,
+        lock: transaction.LOCK.UPDATE,
       });
       const tripIds = userTrips.map((t) => (t as any).id as string);
       if (tripIds.length > 0) {
         await Location.destroy({ where: { tripId: tripIds }, transaction });
         await Trip.destroy({ where: { deliveryId: id }, transaction });
       }
-      await user.destroy({ transaction });
+      await lockedUser.destroy({ transaction });
     });
 
     clearDeliverySeen(id);

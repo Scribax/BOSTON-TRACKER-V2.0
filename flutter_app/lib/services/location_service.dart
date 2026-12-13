@@ -199,10 +199,12 @@ class LocationService {
     _startBatteryTimer();
     _startWatchdogTimer();
 
-    // Flush any leftover offline points right away
-    if (_offlineQueue.isNotEmpty) {
-      _flushPendingOfflineLocations();
-    }
+    // Flush any leftover offline points (and any points buffered by background isolate) right away
+    _mergeBackgroundOfflineQueue().then((_) {
+      if (_offlineQueue.isNotEmpty) {
+        _flushPendingOfflineLocations();
+      }
+    });
 
     _logger.i(
         'LocationService started (queued=${_offlineQueue.length}, initialKm=$_totalDistanceKm)');
@@ -230,9 +232,30 @@ class LocationService {
     await _storage.clearOfflineLocationQueue();
   }
 
+  Future<void> _mergeBackgroundOfflineQueue() async {
+    final bgPoints = await _storage.drainBackgroundOfflineQueue();
+    if (bgPoints.isEmpty) return;
+
+    _offlineQueue.addAll(bgPoints);
+    _offlineQueue.sort((a, b) {
+      final ta = a['timestamp']?.toString() ?? '';
+      final tb = b['timestamp']?.toString() ?? '';
+      return ta.compareTo(tb);
+    });
+    if (_offlineQueue.length > _maxOfflineQueue) {
+      _offlineQueue.removeRange(0, _offlineQueue.length - _maxOfflineQueue);
+    }
+    await _storage.saveOfflineLocationQueue(
+      List<Map<String, dynamic>>.from(_offlineQueue),
+    );
+    _logger.i('Merged ${bgPoints.length} background offline GPS points');
+  }
+
   void flushQueue() {
     if (!_isTracking) return;
-    _flushPendingOfflineLocations();
+    _mergeBackgroundOfflineQueue().then((_) {
+      _flushPendingOfflineLocations();
+    });
     if (_lastPosition != null) {
       _sendMetrics(_lastPosition!);
     }

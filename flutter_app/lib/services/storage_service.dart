@@ -2,12 +2,14 @@ import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user.dart';
+import '../models/trip.dart';
 import '../models/delivery_destination.dart';
 
 class StorageService {
   late final SharedPreferences _prefs;
   final _secureStorage = const FlutterSecureStorage();
   static const String _offlineQueueKey = 'offline_location_queue_v1';
+  static const String _bgOfflineQueueKey = 'fg_offline_location_queue';
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
@@ -72,6 +74,29 @@ class StorageService {
     await _prefs.remove('currentTrip');
   }
 
+  Future<void> saveActiveTrip(Trip? trip) async {
+    if (trip == null) {
+      await _prefs.remove('currentTrip');
+    } else {
+      await _prefs.setString('currentTrip', jsonEncode(trip.toJson()));
+    }
+  }
+
+  Trip? getCachedActiveTrip() {
+    final raw = _prefs.getString('currentTrip');
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return Trip.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return Trip.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+    return null;
+  }
+
   // Offline location queue persistence
   Future<void> saveOfflineLocationQueue(
       List<Map<String, dynamic>> queue) async {
@@ -93,8 +118,26 @@ class StorageService {
     return [];
   }
 
+  Future<List<Map<String, dynamic>>> drainBackgroundOfflineQueue() async {
+    try {
+      await _prefs.reload();
+      final raw = _prefs.getString(_bgOfflineQueueKey);
+      if (raw == null || raw.isEmpty) return [];
+      await _prefs.remove(_bgOfflineQueueKey);
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
   Future<void> clearOfflineLocationQueue() async {
     await _prefs.remove(_offlineQueueKey);
+    await _prefs.remove(_bgOfflineQueueKey);
   }
 
   // Delivery destination

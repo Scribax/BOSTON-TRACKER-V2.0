@@ -127,6 +127,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               : (trip?.duration ?? 0),
         });
       } else if (response.success && response.data != null) {
+        await _storageService.saveActiveTrip(response.data);
         if (mounted) setState(() => _activeTrip = response.data);
       }
     } catch (_) {}
@@ -250,6 +251,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _handleRemoteTripStopped(Map<String, dynamic> data) {
     _locationService.stopTracking();
     _locationService.clearOfflineQueue();
+    _storageService.saveActiveTrip(null);
     _tripPollingTimer?.cancel();
     _clockTimer?.cancel();
     DeliveryForegroundService.stop();
@@ -301,6 +303,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _forceLogout(String reason) async {
     _locationService.stopTracking();
     _locationService.clearOfflineQueue();
+    await _storageService.saveActiveTrip(null);
     _tripPollingTimer?.cancel();
     _clockTimer?.cancel();
     _socketService.disconnect();
@@ -388,6 +391,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final response = await _apiService.getActiveTrip();
 
       if (response.success) {
+        await _storageService.saveActiveTrip(response.data);
         if (mounted) {
           setState(() {
             _activeTrip = response.data;
@@ -404,12 +408,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             initialValidLocations: _activeTrip!.totalLocations,
           );
         }
+      } else if (response.isNetworkError) {
+        await _restoreCachedActiveTripOffline();
       }
     } catch (_) {
-      // Keep UI usable even if offline
+      await _restoreCachedActiveTripOffline();
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  Future<void> _restoreCachedActiveTripOffline() async {
+    final cached = _storageService.getCachedActiveTrip();
+    if (cached == null || !cached.isActive) return;
+    if (mounted) {
+      setState(() => _activeTrip = cached);
+    }
+    final user = await _storageService.getUser();
+    await _refreshReadinessAndEnsureService();
+    _startLocationTracking(
+      deliveryName: user?.name,
+      initialDistanceKm: cached.mileage,
+      initialStartTime: cached.startTime,
+      initialValidLocations: cached.totalLocations,
+    );
   }
 
   Future<void> _configurePermissionsAndBattery() async {
@@ -508,6 +530,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
 
       if (response.success && response.data != null) {
+        await _storageService.saveActiveTrip(response.data);
         if (mounted) {
           setState(() {
             _activeTrip = response.data;

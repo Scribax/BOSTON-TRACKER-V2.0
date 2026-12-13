@@ -23,6 +23,7 @@ export default function LoginPage() {
       const res = await api.post('/auth/login', { employeeId, password });
       const data = res.data?.data || res.data;
       const token = data.token;
+      const refreshToken = data.refreshToken;
       const user = data.user || data;
 
       if (user.role !== 'admin') {
@@ -33,6 +34,9 @@ export default function LoginPage() {
 
       disconnectSocket();
       Cookies.set('token', token, { expires: 7 });
+      if (refreshToken) {
+        Cookies.set('refreshToken', refreshToken, { expires: 7 });
+      }
       Cookies.set('user', JSON.stringify(user), { expires: 7 });
       router.push('/');
       router.refresh();

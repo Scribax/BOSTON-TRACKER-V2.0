@@ -14,6 +14,7 @@ import {
   getDeliveryHistory,
   getMyActiveTrip,
   getDeliveryDestinationTimeline,
+  getMyLastDestination,
 } from '@controllers/deliveries';
 import { authenticate, authorize, authorizeOwnership } from '@middleware/auth';
 
@@ -24,6 +25,7 @@ router.get('/', authenticate, authorize('admin'), getActiveDeliveries);
 
 // Delivery routes
 router.get('/my-trip', authenticate, authorize('delivery'), getMyActiveTrip);
+router.get('/my-destination', authenticate, authorize('delivery'), getMyLastDestination);
 
 // Trip management (delivery or admin)
 router.post('/:id/start', authenticate, authorizeOwnership, startDeliveryTrip);

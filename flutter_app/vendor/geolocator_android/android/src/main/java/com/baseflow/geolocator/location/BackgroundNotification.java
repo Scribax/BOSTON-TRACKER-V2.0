@@ -78,8 +78,8 @@ public class BackgroundNotification {
             boolean notify
     ) {
         int iconId = getDrawableId(options.getNotificationIcon().getName(), options.getNotificationIcon().getDefType());
-        if(iconId == 0) {
-            getDrawableId("ic_launcher.png", "mipmap");
+        if (iconId == 0) {
+            iconId = getDrawableId("ic_launcher", "mipmap");
         }
 
         builder = builder

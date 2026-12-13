@@ -21,7 +21,9 @@ export default function HistoryPage() {
   const [selectedTripIds, setSelectedTripIds] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
 
-  useEffect(() => { fetchTrips(); }, []);
+  useEffect(() => {
+    fetchTrips();
+  }, []);
 
   const fetchTrips = async () => {
     try {
@@ -43,7 +45,12 @@ export default function HistoryPage() {
       if (filterDelivery) {
         const name = (t.delivery?.name || '').toLowerCase();
         const empId = (t.delivery?.employeeId || '').toLowerCase();
-        if (!name.includes(filterDelivery.toLowerCase()) && !empId.includes(filterDelivery.toLowerCase())) return false;
+        if (
+          !name.includes(filterDelivery.toLowerCase()) &&
+          !empId.includes(filterDelivery.toLowerCase())
+        ) {
+          return false;
+        }
       }
       if (filterDateFrom && new Date(t.startTime) < new Date(filterDateFrom)) return false;
       if (filterDateTo && new Date(t.startTime) > new Date(filterDateTo + 'T23:59:59')) return false;
@@ -57,13 +64,38 @@ export default function HistoryPage() {
     try {
       const res = await api.get(`/trips/details/${trip.id}`);
       setRouteLocations(res.data?.data?.locations || []);
-    } catch { setRouteLocations([]); }
-    finally { setLoadingRoute(false); }
+    } catch {
+      setRouteLocations([]);
+    } finally {
+      setLoadingRoute(false);
+    }
+  };
+
+  const fmt = (s: number) => {
+    if (!s || s <= 0) return '< 1m';
+    const h = Math.floor(s / 3600),
+      m = Math.floor((s % 3600) / 60);
+    if (h > 0) return `${h}h ${m}m`;
+    return m > 0 ? `${m}m` : '< 1m';
+  };
+  const fmtDist = (km: number) => {
+    if (!km) return '0 m';
+    return km < 1 ? `${(km * 1000).toFixed(0)} m` : `${km.toFixed(2)} km`;
   };
 
   const exportCSV = () => {
-    const headers = ['Delivery', 'ID Empleado', 'Fecha', 'Hora Inicio', 'Hora Fin', 'Duración', 'Distancia (km)', 'Vel. Prom (km/h)', 'Vel. Máx (km/h)'];
-    const rows = filtered.map(t => [
+    const headers = [
+      'Delivery',
+      'ID Empleado',
+      'Fecha',
+      'Hora Inicio',
+      'Hora Fin',
+      'Duración',
+      'Distancia (km)',
+      'Vel. Prom (km/h)',
+      'Vel. Máx (km/h)',
+    ];
+    const rows = filtered.map((t) => [
       t.delivery?.name || 'N/A',
       t.delivery?.employeeId || '',
       new Date(t.startTime).toLocaleDateString('es-AR'),
@@ -74,22 +106,14 @@ export default function HistoryPage() {
       t.averageSpeed?.toFixed(0) || '0',
       t.maxSpeed?.toFixed(0) || '0',
     ]);
-    const csv = [headers, ...rows].map(r => r.map(v => `"${v}"`).join(',')).join('\n');
+    const csv = [headers, ...rows].map((r) => r.map((v) => `"${v}"`).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = `historial-viajes-${new Date().toISOString().slice(0,10)}.csv`;
-    a.click(); URL.revokeObjectURL(url);
-  };
-
-  const fmt = (s: number) => {
-    if (!s) return '0m';
-    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
-    return h > 0 ? `${h}h ${m}m` : `${m}m`;
-  };
-  const fmtDist = (km: number) => {
-    if (!km) return '0 m';
-    return km < 1 ? `${(km * 1000).toFixed(0)} m` : `${km.toFixed(2)} km`;
+    a.href = url;
+    a.download = `historial-viajes-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const toggleTripSelection = (tripId: string) => {
@@ -98,9 +122,15 @@ export default function HistoryPage() {
     );
   };
 
-  const selectAllFiltered = () => {
-    const ids = filtered.map((trip) => trip.id);
-    setSelectedTripIds(ids);
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((trip) => selectedTripIds.includes(trip.id));
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelectedTripIds([]);
+    } else {
+      setSelectedTripIds(filtered.map((trip) => trip.id));
+    }
   };
 
   const clearSelection = () => {
@@ -146,32 +176,29 @@ export default function HistoryPage() {
   return (
     <DashboardLayout>
       <div className="p-6">
-        {/* Header */}
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div className="flex items-center gap-3">
             <History className="w-6 h-6 text-red-600" />
             <h2 className="text-xl font-bold text-gray-900">Historial de Viajes</h2>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-sm text-gray-500">{filtered.length} de {trips.length} viajes</span>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-sm text-gray-500">
+              {filtered.length} de {trips.length} viajes
+            </span>
             {selectedTripIds.length > 0 && (
               <span className="text-sm text-red-600 font-medium">
                 {selectedTripIds.length} seleccionados
               </span>
             )}
             <label className="flex items-center gap-1.5 text-xs text-gray-500 cursor-pointer select-none">
-              <input type="checkbox" checked={hideShort} onChange={e => setHideShort(e.target.checked)} className="rounded" />
+              <input
+                type="checkbox"
+                checked={hideShort}
+                onChange={(e) => setHideShort(e.target.checked)}
+                className="rounded"
+              />
               Ocultar &lt;1min
             </label>
-            {filtered.length > 0 && (
-              <button
-                onClick={selectAllFiltered}
-                className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium rounded-lg flex items-center gap-1.5 transition-colors"
-              >
-                <CheckSquare className="w-3.5 h-3.5" />
-                Seleccionar todos
-              </button>
-            )}
             {selectedTripIds.length > 0 && (
               <>
                 <button
@@ -191,15 +218,16 @@ export default function HistoryPage() {
               </>
             )}
             {filtered.length > 0 && (
-              <button onClick={exportCSV}
-                className="px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded-lg flex items-center gap-1.5 transition-colors">
+              <button
+                onClick={exportCSV}
+                className="px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded-lg flex items-center gap-1.5 transition-colors"
+              >
                 <Download className="w-3.5 h-3.5" /> Exportar CSV
               </button>
             )}
           </div>
         </div>
 
-        {/* Filters */}
         <div className="flex flex-wrap gap-3 mb-5">
           <div className="relative flex-1 min-w-[180px]">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
@@ -224,8 +252,14 @@ export default function HistoryPage() {
             className="px-3 py-2 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-red-500 outline-none"
           />
           {(filterDelivery || filterDateFrom || filterDateTo) && (
-            <button onClick={() => { setFilterDelivery(''); setFilterDateFrom(''); setFilterDateTo(''); }}
-              className="px-3 py-2 text-sm text-red-600 hover:bg-red-50 rounded-lg flex items-center gap-1 border border-red-200">
+            <button
+              onClick={() => {
+                setFilterDelivery('');
+                setFilterDateFrom('');
+                setFilterDateTo('');
+              }}
+              className="px-3 py-2 text-sm text-red-600 hover:bg-red-50 rounded-lg flex items-center gap-1 border border-red-200"
+            >
               <X className="w-4 h-4" /> Limpiar
             </button>
           )}
@@ -241,17 +275,26 @@ export default function HistoryPage() {
             <p className="text-gray-500 font-medium">No hay viajes completados</p>
           </div>
         ) : (
-          <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+          <div className="bg-white rounded-xl border border-gray-200 overflow-x-auto">
             <table className="w-full">
               <thead className="bg-gray-50 border-b border-gray-200">
                 <tr>
+                  <th className="px-4 py-3 w-10 text-left">
+                    <button
+                      onClick={toggleSelectAllFiltered}
+                      className="text-gray-500 hover:text-red-600"
+                      title={allFilteredSelected ? 'Deseleccionar todos' : 'Seleccionar todos'}
+                    >
+                      {allFilteredSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                    </button>
+                  </th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Delivery</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Fecha / Hora</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Duración</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Distancia</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Vel. Prom</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Vel. Máx</th>
-                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Ruta</th>
+                  <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Acciones</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
@@ -271,10 +314,21 @@ export default function HistoryPage() {
                       <p className="text-xs text-gray-500">{trip.delivery?.employeeId || trip.deliveryId?.slice(0, 8)}</p>
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-600">
-                      <p>{new Date(trip.startTime).toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' })}</p>
+                      <p>
+                        {new Date(trip.startTime).toLocaleDateString('es-AR', {
+                          day: '2-digit',
+                          month: '2-digit',
+                          year: 'numeric',
+                        })}
+                      </p>
                       <p className="text-xs text-gray-400">
                         {new Date(trip.startTime).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}
-                        {trip.endTime ? ` → ${new Date(trip.endTime).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}` : ''}
+                        {trip.endTime
+                          ? ` → ${new Date(trip.endTime).toLocaleTimeString('es-AR', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}`
+                          : ''}
                       </p>
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-600">{fmt(trip.totalTime)}</td>
@@ -283,9 +337,11 @@ export default function HistoryPage() {
                     <td className="px-4 py-3 text-sm text-gray-600">{trip.maxSpeed?.toFixed(0) || 0} km/h</td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2">
-                        <button onClick={() => openRoute(trip)}
+                        <button
+                          onClick={() => openRoute(trip)}
                           className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
-                          title="Ver ruta">
+                          title="Ver ruta"
+                        >
                           <MapPin className="w-4 h-4" />
                         </button>
                         <button
@@ -304,7 +360,6 @@ export default function HistoryPage() {
           </div>
         )}
 
-        {/* Route Modal */}
         {selectedTrip && (
           <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
             <div className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col">
@@ -313,11 +368,17 @@ export default function HistoryPage() {
                   <h3 className="font-bold text-gray-900">Ruta del viaje</h3>
                   <p className="text-sm text-gray-500">
                     {selectedTrip.delivery?.name} — {new Date(selectedTrip.startTime).toLocaleDateString('es-AR')}
-                    {' · '}{fmtDist(selectedTrip.totalMileage)} · {fmt(selectedTrip.totalTime)}
+                    {' · '}
+                    {fmtDist(selectedTrip.totalMileage)} · {fmt(selectedTrip.totalTime)}
                   </p>
                 </div>
-                <button onClick={() => { setSelectedTrip(null); setRouteLocations([]); }}
-                  className="p-2 hover:bg-gray-100 rounded-lg transition-colors">
+                <button
+                  onClick={() => {
+                    setSelectedTrip(null);
+                    setRouteLocations([]);
+                  }}
+                  className="p-2 hover:bg-gray-100 rounded-lg transition-colors"
+                >
                   <X className="w-5 h-5" />
                 </button>
               </div>

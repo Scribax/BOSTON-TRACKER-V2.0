@@ -16,11 +16,14 @@ function playBeep() {
     const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.connect(gain); gain.connect(ctx.destination);
-    osc.frequency.value = 880; osc.type = 'sine';
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.frequency.value = 880;
+    osc.type = 'sine';
     gain.gain.setValueAtTime(0.3, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
-    osc.start(ctx.currentTime); osc.stop(ctx.currentTime + 0.4);
+    osc.start(ctx.currentTime);
+    osc.stop(ctx.currentTime + 0.4);
   } catch {}
 }
 
@@ -43,6 +46,8 @@ export default function TrackingPage() {
         employeeId: t.delivery?.employeeId || t.employeeId || '',
         tripId: t.id || t.tripId,
         startTime: t.startTime,
+        mileage: t.mileage ?? 0,
+        totalLocations: t.totalLocations ?? 0,
         lastSeenAt: t.lastSeenAt || t.lastLocation?.timestamp || null,
         isOnline: t.isOnline ?? null,
         location: t.lastLocation || null,
@@ -50,13 +55,15 @@ export default function TrackingPage() {
         lastDestination: t.lastDestination || null,
         destinationHistory: t.destinationHistory || [],
       }));
-      setDeliveries((prev) => mapped.map((d) => {
-        const existing = prev.find((p) => p.id === d.id);
-        if (existing && d.location && d.location.batteryLevel == null && existing.location?.batteryLevel != null) {
-          return { ...d, location: { ...d.location, batteryLevel: existing.location.batteryLevel } };
-        }
-        return d;
-      }));
+      setDeliveries((prev) =>
+        mapped.map((d) => {
+          const existing = prev.find((p) => p.id === d.id);
+          if (existing && d.location && d.location.batteryLevel == null && existing.location?.batteryLevel != null) {
+            return { ...d, location: { ...d.location, batteryLevel: existing.location.batteryLevel } };
+          }
+          return d;
+        })
+      );
     } catch (err) {
       console.error('Error fetching active trips:', err);
     }
@@ -66,11 +73,17 @@ export default function TrackingPage() {
     try {
       const res = await api.get(`/deliveries/${deliveryId}/destination-timeline`);
       const destinations = res.data?.data?.destinations || [];
-      setDestinationTimeline((prev) => ({ ...prev, [deliveryId]: destinations }));
+      setDestinationTimeline((prev) => ({ ...prev, [deliveryId]: destinations.slice().reverse() }));
     } catch (err) {
       console.error('Error fetching destination timeline:', err);
     }
   }, []);
+
+  useEffect(() => {
+    if (selectedId) {
+      void fetchDestinationTimeline(selectedId);
+    }
+  }, [selectedId, fetchDestinationTimeline]);
 
   useEffect(() => {
     fetchActiveTrips();
@@ -88,6 +101,8 @@ export default function TrackingPage() {
         employeeId: data.employeeId || '',
         tripId: data.tripId,
         startTime: data.startTime || new Date().toISOString(),
+        mileage: 0,
+        totalLocations: 0,
         lastSeenAt: data.startTime || new Date().toISOString(),
         isOnline: true,
         location: null,
@@ -123,11 +138,20 @@ export default function TrackingPage() {
         timestamp: data.currentLocation?.timestamp ?? data.timestamp ?? new Date().toISOString(),
       };
       setDeliveries((prev) =>
-        prev.map((d) =>
-          d.id === data.deliveryId
-            ? { ...d, location: loc, lastSeenAt: loc.timestamp, isOnline: true }
-            : d
-        )
+        prev.map((d) => {
+          if (d.id !== data.deliveryId) return d;
+          const existingTs = d.location?.timestamp ? new Date(d.location.timestamp).getTime() : 0;
+          const incomingTs = new Date(loc.timestamp).getTime();
+          const shouldMoveMarker = !d.location || Number.isNaN(incomingTs) || incomingTs >= existingTs;
+          return {
+            ...d,
+            location: shouldMoveMarker ? loc : d.location,
+            mileage: data.mileage ?? d.mileage,
+            totalLocations: data.totalLocations ?? (d.totalLocations ?? 0) + 1,
+            lastSeenAt: data.lastSeenAt || loc.timestamp,
+            isOnline: true,
+          };
+        })
       );
     });
 
@@ -135,14 +159,13 @@ export default function TrackingPage() {
       setDeliveries((prev) =>
         prev.map((d) =>
           d.id === data.deliveryId
-            ? { ...d, metrics: data }
+            ? { ...d, metrics: data, lastSeenAt: new Date().toISOString(), isOnline: true }
             : d
         )
       );
     });
 
     socket.on('deliveryDestination', (data: DeliveryDestination) => {
-      console.log('deliveryDestination received', data);
       setDeliveries((prev) =>
         prev.map((d) =>
           d.id === data.deliveryId
@@ -216,12 +239,6 @@ export default function TrackingPage() {
     const delivery = deliveries.find((d) => d.id === deliveryId);
     if (!delivery) return;
     const assignedAt = new Date().toISOString();
-    console.log('[dashboard] sending destination', {
-      deliveryId,
-      deliveryName: delivery.name,
-      latitude: menuPoint.latitude,
-      longitude: menuPoint.longitude,
-    });
     const socket = getSocket();
     socket.emit('deliveryDestination', {
       deliveryId,
@@ -231,7 +248,6 @@ export default function TrackingPage() {
       label: `Destino para ${delivery.name}`,
       assignedAt,
     });
-    console.log('[dashboard] destination emitted', deliveryId);
     setDeliveries((prev) =>
       prev.map((d) =>
         d.id === deliveryId
@@ -263,6 +279,15 @@ export default function TrackingPage() {
       console.error('Error stopping trip:', err);
     }
   };
+
+  const clampedMenuX =
+    typeof window !== 'undefined' && menuPoint
+      ? Math.min(menuPoint.x + 8, Math.max(12, window.innerWidth - 310))
+      : (menuPoint?.x ?? 0) + 8;
+  const clampedMenuY =
+    typeof window !== 'undefined' && menuPoint
+      ? Math.min(menuPoint.y + 8, Math.max(12, window.innerHeight - 320))
+      : (menuPoint?.y ?? 0) + 8;
 
   return (
     <DashboardLayout>
@@ -302,7 +327,6 @@ export default function TrackingPage() {
             </div>
           </div>
 
-          {/* Search */}
           {deliveries.length > 0 && (
             <div className="px-4 py-2 border-b border-gray-100">
               <div className="relative">
@@ -329,13 +353,27 @@ export default function TrackingPage() {
               </div>
             ) : (
               deliveries
-                .filter(d => !search || d.name.toLowerCase().includes(search.toLowerCase()) || d.employeeId.toLowerCase().includes(search.toLowerCase()))
+                .filter(
+                  (d) =>
+                    !search ||
+                    d.name.toLowerCase().includes(search.toLowerCase()) ||
+                    d.employeeId.toLowerCase().includes(search.toLowerCase())
+                )
                 .map((delivery) => {
-                  const loc = delivery.lastLocation || delivery.location;
-                  const lastUpdate = loc?.timestamp ? new Date(loc.timestamp) : null;
-                  const minsWithoutSignal = lastUpdate ? Math.floor((Date.now() - lastUpdate.getTime()) / 60000) : null;
-                  const noSignal = minsWithoutSignal !== null && minsWithoutSignal >= 3 && (delivery.totalLocations ?? 0) > 0;
-                  const isWaitingFirstLocation = !loc && (delivery.totalLocations ?? 0) === 0;
+                  const lastSignal = delivery.lastSeenAt
+                    ? new Date(delivery.lastSeenAt)
+                    : delivery.location?.timestamp
+                      ? new Date(delivery.location.timestamp)
+                      : null;
+                  const minsWithoutSignal = lastSignal
+                    ? Math.floor((Date.now() - lastSignal.getTime()) / 60000)
+                    : null;
+                  const noSignal =
+                    minsWithoutSignal !== null &&
+                    minsWithoutSignal >= 3 &&
+                    (delivery.totalLocations ?? 0) > 0;
+                  const isWaitingFirstLocation =
+                    !delivery.location && (delivery.totalLocations ?? 0) === 0;
                   return (
                     <div key={delivery.id}>
                       {isWaitingFirstLocation && (
@@ -361,32 +399,43 @@ export default function TrackingPage() {
                           <div className="font-semibold mb-1">Último destino</div>
                           <div>{delivery.lastDestination.label || delivery.lastDestination.deliveryName}</div>
                           <div className="mt-1 text-blue-700">
-                            {delivery.lastDestination.latitude.toFixed(5)}, {delivery.lastDestination.longitude.toFixed(5)}
+                            {delivery.lastDestination.latitude.toFixed(5)},{' '}
+                            {delivery.lastDestination.longitude.toFixed(5)}
                           </div>
                           <div className="mt-1">
                             Estado:{' '}
-                            {delivery.lastDestination.acknowledgedAt ? 'Recibido por delivery' : 'Pendiente de confirmación'}
+                            {delivery.lastDestination.acknowledgedAt
+                              ? 'Recibido por delivery'
+                              : 'Pendiente de confirmación'}
                           </div>
                         </div>
                       )}
-                      {delivery.id === selectedId && (destinationTimeline[delivery.id] || []).length > 0 && (
-                        <div className="mt-2 rounded-lg border border-gray-200 bg-white p-3">
-                          <div className="font-semibold text-sm text-gray-900 mb-2">Timeline de destinos</div>
-                          <div className="space-y-2 max-h-48 overflow-y-auto">
-                            {(destinationTimeline[delivery.id] || []).map((item) => (
-                              <div key={`${item.deliveryId}-${item.assignedAt}`} className="text-xs p-2 rounded border border-gray-100">
-                                <div className="font-medium text-gray-800">{item.label || item.deliveryName}</div>
-                                <div className="text-gray-500">
-                                  {item.latitude.toFixed(5)}, {item.longitude.toFixed(5)}
+                      {delivery.id === selectedId &&
+                        (destinationTimeline[delivery.id] || []).length > 0 && (
+                          <div className="mt-2 rounded-lg border border-gray-200 bg-white p-3">
+                            <div className="font-semibold text-sm text-gray-900 mb-2">
+                              Timeline de destinos
+                            </div>
+                            <div className="space-y-2 max-h-48 overflow-y-auto">
+                              {(destinationTimeline[delivery.id] || []).map((item) => (
+                                <div
+                                  key={`${item.deliveryId}-${item.assignedAt}`}
+                                  className="text-xs p-2 rounded border border-gray-100"
+                                >
+                                  <div className="font-medium text-gray-800">
+                                    {item.label || item.deliveryName}
+                                  </div>
+                                  <div className="text-gray-500">
+                                    {item.latitude.toFixed(5)}, {item.longitude.toFixed(5)}
+                                  </div>
+                                  <div className="text-gray-500">
+                                    {item.acknowledgedAt ? 'ACK recibido' : 'Sin ACK'}
+                                  </div>
                                 </div>
-                                <div className="text-gray-500">
-                                  {item.acknowledgedAt ? 'ACK recibido' : 'Sin ACK'}
-                                </div>
-                              </div>
-                            ))}
+                              ))}
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        )}
                     </div>
                   );
                 })
@@ -398,7 +447,7 @@ export default function TrackingPage() {
           <div className="fixed inset-0 z-[800] bg-black/20" onClick={() => setMenuPoint(null)}>
             <div
               className="absolute min-w-72 rounded-xl bg-white shadow-2xl border border-gray-200 p-3"
-              style={{ left: menuPoint.x + 8, top: menuPoint.y + 8 }}
+              style={{ left: clampedMenuX, top: clampedMenuY }}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between mb-3">
@@ -408,22 +457,31 @@ export default function TrackingPage() {
                     {menuPoint.latitude.toFixed(5)}, {menuPoint.longitude.toFixed(5)}
                   </p>
                 </div>
-                <button onClick={() => setMenuPoint(null)} className="text-gray-400 hover:text-gray-600">
+                <button
+                  onClick={() => setMenuPoint(null)}
+                  className="text-gray-400 hover:text-gray-600"
+                >
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <div className="space-y-2 max-h-72 overflow-y-auto">
-                {deliveries.map((delivery) => (
-                  <button
-                    key={delivery.id}
-                    onClick={() => sendDestination(delivery.id)}
-                    className="w-full flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 hover:bg-gray-50 text-left"
-                  >
-                    <MapPin className="w-4 h-4 text-red-600" />
-                    <span className="text-sm font-medium text-gray-800">{delivery.name}</span>
-                  </button>
-                ))}
-              </div>
+              {deliveries.length === 0 ? (
+                <p className="text-xs text-gray-500 py-2">
+                  No hay deliveries con viaje activo para asignar destino.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {deliveries.map((delivery) => (
+                    <button
+                      key={delivery.id}
+                      onClick={() => sendDestination(delivery.id)}
+                      className="w-full flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 hover:bg-gray-50 text-left"
+                    >
+                      <MapPin className="w-4 h-4 text-red-600" />
+                      <span className="text-sm font-medium text-gray-800">{delivery.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -6,6 +6,7 @@ import { Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { Op } from 'sequelize';
 
+import { getJwtExpire, getJwtRefreshExpire, getJwtSecret } from '@config/auth';
 import { User, Trip, Location } from '@models/index';
 import { Server as SocketIOServer } from 'socket.io';
 import { calculateTotalDistance, filterGPSNoise, calculateAverageSpeed } from '@utils/geo';
@@ -19,24 +20,14 @@ import type {
   CreateUserRequest,
 } from '../types/index';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key';
-const JWT_EXPIRE = process.env.JWT_EXPIRE || '7d';
-const JWT_REFRESH_EXPIRE = process.env.JWT_REFRESH_EXPIRE || '30d';
-
-/**
- * Generate JWT token
- */
 const generateToken = (id: string, role: string): string => {
-  return jwt.sign({ id, role }, JWT_SECRET as string, { expiresIn: JWT_EXPIRE } as any);
+  return jwt.sign({ id, role }, getJwtSecret(), { expiresIn: getJwtExpire() } as any);
 };
 
 const generateRefreshToken = (id: string, role: string): string => {
-  return jwt.sign({ id, role, type: 'refresh' }, JWT_SECRET as string, { expiresIn: JWT_REFRESH_EXPIRE } as any);
+  return jwt.sign({ id, role, type: 'refresh' }, getJwtSecret(), { expiresIn: getJwtRefreshExpire() } as any);
 };
 
-/**
- * Convert User to UserDTO (remove sensitive data)
- */
 const toUserDTO = (user: User): UserDTO => ({
   id: user.id,
   name: user.name,
@@ -59,7 +50,6 @@ export const login = async (
   try {
     const { email, employeeId, password } = req.body as LoginRequest;
 
-    // Validate input
     if (!password || (!email && !employeeId)) {
       res.status(400).json({
         success: false,
@@ -69,7 +59,6 @@ export const login = async (
       return;
     }
 
-    // Find user by email or employeeId (case-insensitive)
     const identifier = (email || employeeId || '').trim();
     const user: User | null = await User.findOne({
       where: {
@@ -80,7 +69,6 @@ export const login = async (
       },
     });
 
-    // Verify user and password
     if (!user || !(await user.matchPassword(password))) {
       res.status(401).json({
         success: false,
@@ -90,7 +78,6 @@ export const login = async (
       return;
     }
 
-    // Check if active
     if (!user.isActive) {
       res.status(401).json({
         success: false,
@@ -100,11 +87,9 @@ export const login = async (
       return;
     }
 
-    // Update last login
     user.lastLogin = new Date();
     await user.save({ validate: false } as any);
 
-    // Generate token
     const token = generateToken(user.id, user.role);
     const refreshToken = generateRefreshToken(user.id, user.role);
 
@@ -181,7 +166,7 @@ export const refreshToken = async (
       return;
     }
 
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: string; role?: string; type?: string };
+    const decoded = jwt.verify(token, getJwtSecret()) as { id: string; role?: string; type?: string };
     if (decoded.type !== 'refresh') {
       res.status(401).json({
         success: false,
@@ -232,7 +217,6 @@ export const logout = async (
   _req: AuthenticatedRequest,
   res: Response<ApiResponse>
 ): Promise<void> => {
-  // In JWT, logout is handled client-side by removing the token
   res.json({
     success: true,
     message: 'Sesión cerrada exitosamente',
@@ -244,7 +228,7 @@ export const logout = async (
 // ==========================================
 
 export const getAllUsers = async (
-  req: AuthenticatedRequest,
+  _req: AuthenticatedRequest,
   res: Response<ApiResponse<{ users: UserDTO[]; count: number }>>
 ): Promise<void> => {
   try {
@@ -253,7 +237,6 @@ export const getAllUsers = async (
       order: [['createdAt', 'DESC']],
     });
 
-    // Get active trip info for deliveries
     const usersWithTripInfo = await Promise.all(
       users.map(async (user) => {
         const userDTO = toUserDTO(user);
@@ -278,7 +261,7 @@ export const getAllUsers = async (
 
     res.json({
       success: true,
-      data: usersWithTripInfo as UserDTO[],
+      data: usersWithTripInfo as unknown as UserDTO[],
       count: users.length,
     } as any);
   } catch (error) {
@@ -302,8 +285,12 @@ export const createUser = async (
   try {
     const { name, email, employeeId, password, role, phone } = req.body as CreateUserRequest;
 
-    // Validation
-    if (!name || !password || !role) {
+    const cleanName = name?.trim();
+    const cleanEmail = email?.trim() || undefined;
+    const cleanEmployeeId = employeeId?.trim() || undefined;
+    const cleanPhone = phone?.trim() || undefined;
+
+    if (!cleanName || !password || !role) {
       res.status(400).json({
         success: false,
         message: 'Nombre, contraseña y rol son requeridos',
@@ -312,8 +299,7 @@ export const createUser = async (
       return;
     }
 
-    // Validate role-specific fields
-    if (role === 'admin' && !email) {
+    if (role === 'admin' && !cleanEmail) {
       res.status(400).json({
         success: false,
         message: 'Email es requerido para administradores',
@@ -322,7 +308,7 @@ export const createUser = async (
       return;
     }
 
-    if (role === 'delivery' && !employeeId) {
+    if (role === 'delivery' && !cleanEmployeeId) {
       res.status(400).json({
         success: false,
         message: 'ID de empleado es requerido para deliveries',
@@ -331,9 +317,8 @@ export const createUser = async (
       return;
     }
 
-    // Check for duplicates
-    if (email) {
-      const existingEmail = await User.findOne({ where: { email } });
+    if (cleanEmail) {
+      const existingEmail = await User.findOne({ where: { email: cleanEmail } });
       if (existingEmail) {
         res.status(400).json({
           success: false,
@@ -344,8 +329,8 @@ export const createUser = async (
       }
     }
 
-    if (employeeId) {
-      const existingEmployeeId = await User.findOne({ where: { employeeId } });
+    if (cleanEmployeeId) {
+      const existingEmployeeId = await User.findOne({ where: { employeeId: cleanEmployeeId } });
       if (existingEmployeeId) {
         res.status(400).json({
           success: false,
@@ -356,11 +341,10 @@ export const createUser = async (
       }
     }
 
-    // Create user - only pass defined fields to avoid NULL unique constraint issues
-    const createData: any = { name, password, role, isActive: true };
-    if (email) createData.email = email;
-    if (employeeId) createData.employeeId = employeeId;
-    if (phone) createData.phone = phone;
+    const createData: any = { name: cleanName, password, role, isActive: true };
+    if (cleanEmail) createData.email = cleanEmail;
+    if (cleanEmployeeId) createData.employeeId = cleanEmployeeId;
+    if (cleanPhone) createData.phone = cleanPhone;
 
     const user = await User.create(createData);
 
@@ -403,18 +387,16 @@ export const updateUser = async (
       return;
     }
 
-    // Update fields
-    if (name) user.name = name;
-    if (email) user.email = email;
-    if (employeeId) user.employeeId = employeeId;
-    if (password) user.password = password;
+    if (typeof name === 'string' && name.trim()) user.name = name.trim();
+    if (typeof email === 'string') user.email = email.trim() || (null as any);
+    if (typeof employeeId === 'string') user.employeeId = employeeId.trim() || (null as any);
+    if (typeof password === 'string' && password.length > 0) user.password = password;
     if (role) user.role = role;
-    if (phone) user.phone = phone;
+    if (typeof phone === 'string') user.phone = phone.trim() || (null as any);
     if (typeof isActive === 'boolean') user.isActive = isActive;
 
     await user.save();
 
-    // If deactivating, stop active trip and force logout on device
     if (isActive === false) {
       const io = getIO(req);
       await stopActiveTrip(id, io);
@@ -446,7 +428,7 @@ const getIO = (req: AuthenticatedRequest): SocketIOServer => {
   return (req as AuthenticatedRequest & { io: SocketIOServer }).io;
 };
 
-const stopActiveTrip = async (userId: string, io: SocketIOServer) => {
+const stopActiveTrip = async (userId: string, io: SocketIOServer): Promise<void> => {
   const activeTrip = await Trip.findOne({ where: { deliveryId: userId, status: 'active' } });
   if (!activeTrip) return;
 
@@ -466,10 +448,28 @@ const stopActiveTrip = async (userId: string, io: SocketIOServer) => {
   (activeTrip as any).averageSpeed = finalAvgSpeed;
   await activeTrip.save();
 
+  io.to('admins').emit('tripCompleted', {
+    tripId: (activeTrip as any).id,
+    deliveryId: userId,
+    endTime: (activeTrip as any).endTime,
+    totalMileage: (activeTrip as any).mileage,
+    duration: (activeTrip as any).duration,
+  } as any);
+
   io.to('admins').emit('tripStopped', {
     tripId: (activeTrip as any).id,
     deliveryId: userId,
     endTime: (activeTrip as any).endTime,
+  });
+
+  io.to(`delivery-${userId}`).emit('tripStopped', {
+    tripId: (activeTrip as any).id,
+    deliveryId: userId,
+    endTime: (activeTrip as any).endTime,
+    totalMileage: (activeTrip as any).mileage,
+    duration: (activeTrip as any).duration,
+    stoppedBy: 'admin',
+    message: 'Tu viaje ha sido detenido',
   });
 };
 
@@ -493,15 +493,12 @@ export const deleteUser = async (
 
     const io = getIO(req);
 
-    // Stop any active trip first
     await stopActiveTrip(id, io);
 
-    // Force logout on the device via socket
     io.to(`delivery-${id}`).emit('forceLogout', {
       reason: 'Tu cuenta fue eliminada por el administrador.',
     });
 
-    // Hard delete
     await user.destroy();
 
     res.json({

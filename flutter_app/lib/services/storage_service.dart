@@ -7,9 +7,14 @@ import '../models/delivery_destination.dart';
 class StorageService {
   late final SharedPreferences _prefs;
   final _secureStorage = const FlutterSecureStorage();
+  static const String _offlineQueueKey = 'offline_location_queue_v1';
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
+  }
+
+  Future<void> reload() async {
+    await _prefs.reload();
   }
 
   // Token
@@ -65,6 +70,31 @@ class StorageService {
 
   Future<void> deleteCurrentTrip() async {
     await _prefs.remove('currentTrip');
+  }
+
+  // Offline location queue persistence
+  Future<void> saveOfflineLocationQueue(
+      List<Map<String, dynamic>> queue) async {
+    await _prefs.setString(_offlineQueueKey, jsonEncode(queue));
+  }
+
+  List<Map<String, dynamic>> getOfflineLocationQueue() {
+    final raw = _prefs.getString(_offlineQueueKey);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  Future<void> clearOfflineLocationQueue() async {
+    await _prefs.remove(_offlineQueueKey);
   }
 
   // Delivery destination

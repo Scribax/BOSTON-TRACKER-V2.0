@@ -17,7 +17,7 @@ class TripScreen extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Card(
-                color: AppTheme.successColor.withOpacity(0.08),
+                color: AppTheme.successColor.withValues(alpha: 0.08),
                 child: Padding(
                   padding: const EdgeInsets.all(16),
                   child: Row(
@@ -110,7 +110,7 @@ class _ActionTile extends StatelessWidget {
     return Card(
       child: ListTile(
         leading: CircleAvatar(
-          backgroundColor: AppTheme.primaryColor.withOpacity(0.12),
+          backgroundColor: AppTheme.primaryColor.withValues(alpha: 0.12),
           child: Icon(icon, color: AppTheme.primaryColor),
         ),
         title: Text(title),

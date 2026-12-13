@@ -9,7 +9,6 @@ import { sequelize } from '@config/database';
 import type {
   UserAttributes,
   UserCreationAttributes,
-  UserInstance,
 } from '../types/database';
 
 class User

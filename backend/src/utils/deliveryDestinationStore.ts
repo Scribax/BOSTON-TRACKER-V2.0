@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import type { DeliveryDestinationPayload } from '../types';
 
 type StoredDestination = DeliveryDestinationPayload & {
@@ -5,8 +7,49 @@ type StoredDestination = DeliveryDestinationPayload & {
   acknowledgedAt?: string;
 };
 
+const STORE_FILE = path.join(process.cwd(), '.runtime-destinations.json');
 const lastDestinationByDelivery = new Map<string, StoredDestination>();
 const destinationHistoryByDelivery = new Map<string, StoredDestination[]>();
+
+function loadFromDisk(): void {
+  try {
+    if (!fs.existsSync(STORE_FILE)) return;
+    const raw = fs.readFileSync(STORE_FILE, 'utf8');
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      last?: Record<string, StoredDestination>;
+      history?: Record<string, StoredDestination[]>;
+    };
+    if (parsed.last) {
+      for (const [k, v] of Object.entries(parsed.last)) {
+        lastDestinationByDelivery.set(k, v);
+      }
+    }
+    if (parsed.history) {
+      for (const [k, v] of Object.entries(parsed.history)) {
+        if (Array.isArray(v)) {
+          destinationHistoryByDelivery.set(k, v.slice(-20));
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load destination store:', err);
+  }
+}
+
+function saveToDisk(): void {
+  try {
+    const payload = {
+      last: Object.fromEntries(lastDestinationByDelivery.entries()),
+      history: Object.fromEntries(destinationHistoryByDelivery.entries()),
+    };
+    fs.writeFileSync(STORE_FILE, JSON.stringify(payload), 'utf8');
+  } catch (err) {
+    console.warn('Could not persist destination store:', err);
+  }
+}
+
+loadFromDisk();
 
 export const storeDeliveryDestination = (
   deliveryId: string,
@@ -22,6 +65,7 @@ export const storeDeliveryDestination = (
   const history = destinationHistoryByDelivery.get(deliveryId) ?? [];
   history.push(stored);
   destinationHistoryByDelivery.set(deliveryId, history.slice(-20));
+  saveToDisk();
 
   return stored;
 };
@@ -42,7 +86,10 @@ export const acknowledgeDeliveryDestination = (deliveryId: string, assignedAt: s
   }
 
   const history = destinationHistoryByDelivery.get(deliveryId);
-  if (!history) return;
+  if (!history) {
+    saveToDisk();
+    return;
+  }
 
   const updated = history.map((item) =>
     item.assignedAt === assignedAt
@@ -50,4 +97,5 @@ export const acknowledgeDeliveryDestination = (deliveryId: string, assignedAt: s
       : item
   );
   destinationHistoryByDelivery.set(deliveryId, updated);
+  saveToDisk();
 };

@@ -19,10 +19,13 @@ router.get('/history', authenticate, authorize('admin'), async (
   res: Response<ApiResponse>
 ): Promise<void> => {
   try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 20;
-    const sortBy = (req.query.sortBy as string) || 'endTime';
-    const sortOrder = (req.query.sortOrder as string) || 'DESC';
+    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+    const limit = Math.min(500, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
+    const allowedSortFields = new Set(['startTime', 'endTime', 'mileage', 'duration', 'averageSpeed']);
+    const rawSortBy = (req.query.sortBy as string) || 'endTime';
+    const sortBy = allowedSortFields.has(rawSortBy) ? rawSortBy : 'endTime';
+    const rawSortOrder = ((req.query.sortOrder as string) || 'DESC').toUpperCase();
+    const sortOrder = rawSortOrder === 'ASC' ? 'ASC' : 'DESC';
     const offset = (page - 1) * limit;
 
     const { count, rows: trips } = await Trip.findAndCountAll({
@@ -113,6 +116,7 @@ router.get('/details/:id', authenticate, authorize('admin'), async (
         {
           model: Location,
           as: 'tripLocations',
+          separate: true,
           order: [['timestamp', 'ASC']],
         },
       ],

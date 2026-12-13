@@ -5,14 +5,10 @@
 import { Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 
+import { getJwtSecret } from '@config/auth';
 import { User } from '@models/index';
 import type { ApiResponse, AuthenticatedRequest, UserRole } from '../types/index';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key';
-
-/**
- * Middleware to authenticate requests using JWT
- */
 export const authenticate = async (
   req: AuthenticatedRequest,
   res: Response<ApiResponse>,
@@ -21,7 +17,6 @@ export const authenticate = async (
   try {
     let token: string | undefined;
 
-    // Get token from Authorization header
     if (req.headers.authorization?.startsWith('Bearer ')) {
       token = req.headers.authorization.split(' ')[1];
     }
@@ -35,10 +30,7 @@ export const authenticate = async (
       return;
     }
 
-    // Verify token
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: string };
-
-    // Get user from database
+    const decoded = jwt.verify(token, getJwtSecret()) as { id: string };
     const user = await User.findByPk(decoded.id);
 
     if (!user) {
@@ -50,7 +42,6 @@ export const authenticate = async (
       return;
     }
 
-    // Check if user is active
     if (!user.isActive) {
       res.status(401).json({
         success: false,
@@ -60,13 +51,17 @@ export const authenticate = async (
       return;
     }
 
-    // Attach user to request (exclude password)
-    const { password, ...userWithoutPassword } = user.get();
+    const { password: _password, ...userWithoutPassword } = user.get();
     req.user = userWithoutPassword as any;
 
     next();
   } catch (error) {
-    console.error('Auth error:', error);
+    const errName = error instanceof Error ? error.name : 'UnknownError';
+    if (errName === 'TokenExpiredError') {
+      console.warn('Auth warning: JWT expired');
+    } else {
+      console.error('Auth error:', errName);
+    }
     res.status(401).json({
       success: false,
       message: 'Token no válido',
@@ -75,9 +70,6 @@ export const authenticate = async (
   }
 };
 
-/**
- * Middleware to authorize based on role
- */
 export const authorize = (...roles: UserRole[]) => {
   return (req: AuthenticatedRequest, res: Response<ApiResponse>, next: NextFunction): void => {
     if (!req.user) {
@@ -102,10 +94,6 @@ export const authorize = (...roles: UserRole[]) => {
   };
 };
 
-/**
- * Middleware to authorize resource ownership
- * Allows admins or the resource owner (delivery)
- */
 export const authorizeOwnership = async (
   req: AuthenticatedRequest,
   res: Response<ApiResponse>,
@@ -121,13 +109,11 @@ export const authorizeOwnership = async (
       return;
     }
 
-    // Admins can access any resource
     if (req.user.role === 'admin') {
       next();
       return;
     }
 
-    // Deliveries can only access their own resources
     const resourceId = req.params.id;
     if (req.user.id !== resourceId) {
       res.status(403).json({

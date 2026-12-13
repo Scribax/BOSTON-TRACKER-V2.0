@@ -18,6 +18,11 @@ export default function Map({ deliveries, selectedId, onSelect, onAssignDestinat
   const markersRef = useRef<Record<string, L.Marker>>({});
   const containerRef = useRef<HTMLDivElement>(null);
   const hasAutocentered = useRef(false);
+  const onAssignDestinationRef = useRef(onAssignDestination);
+
+  useEffect(() => {
+    onAssignDestinationRef.current = onAssignDestination;
+  }, [onAssignDestination]);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -33,7 +38,7 @@ export default function Map({ deliveries, selectedId, onSelect, onAssignDestinat
     }).addTo(mapRef.current);
 
     mapRef.current.on('contextmenu', (event) => {
-      onAssignDestination?.({
+      onAssignDestinationRef.current?.({
         latitude: event.latlng.lat,
         longitude: event.latlng.lng,
         x: event.originalEvent.clientX,

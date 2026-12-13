@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:go_router/go_router.dart';
 import '../bloc/auth/auth_bloc.dart';
 import '../config/theme.dart';
 import '../widgets/loading_button.dart';
@@ -171,21 +170,14 @@ class _LoginScreenState extends State<LoginScreen> {
                           onPressed: _login,
                           backgroundColor: AppTheme.primaryColor,
                         ),
-                        
-                        const SizedBox(height: 16),
 
-                        TextButton(
-                          onPressed: () => context.go('/trip'),
-                          child: const Text('Ver pantalla de viaje'),
-                        ),
-                        
                         const Spacer(),
-                        
+
                         const SizedBox(height: 24),
-                        
+
                         // Footer
                         Text(
-                          'BOSTON American Burgers © 2024',
+                          'BOSTON American Burgers',
                           style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: AppTheme.textSecondary,
                           ),

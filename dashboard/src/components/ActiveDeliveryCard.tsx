@@ -4,13 +4,15 @@ import { ActiveDelivery } from '@/lib/types';
 import { Clock, Gauge, Route, Square } from 'lucide-react';
 
 function getInitials(name: string) {
-  return name.split(' ').slice(0, 2).map(w => w[0]).join('').toUpperCase();
+  const parts = (name || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'D';
+  return parts.slice(0, 2).map((w) => w[0]).join('').toUpperCase();
 }
 
 function getColor(name: string) {
-  const colors = ['bg-blue-500','bg-purple-500','bg-indigo-500','bg-teal-500','bg-orange-500','bg-pink-500'];
-  const i = name.charCodeAt(0) % colors.length;
-  return colors[i];
+  const colors = ['bg-blue-500', 'bg-purple-500', 'bg-indigo-500', 'bg-teal-500', 'bg-orange-500', 'bg-pink-500'];
+  const code = (name || 'D').charCodeAt(0);
+  return colors[code % colors.length];
 }
 
 interface Props {
@@ -22,7 +24,7 @@ interface Props {
 
 export default function ActiveDeliveryCard({ delivery, isSelected, onSelect, onStop }: Props) {
   const elapsed = delivery.startTime
-    ? Math.floor((Date.now() - new Date(delivery.startTime).getTime()) / 60000)
+    ? Math.max(0, Math.floor((Date.now() - new Date(delivery.startTime).getTime()) / 60000))
     : 0;
   const lastSeen = delivery.lastSeenAt ? new Date(delivery.lastSeenAt) : null;
   const lastSeenLabel = lastSeen
@@ -31,10 +33,12 @@ export default function ActiveDeliveryCard({ delivery, isSelected, onSelect, onS
   const online = delivery.isOnline ?? false;
 
   const formatDistance = (meters: number) => {
-    if (!meters) return '0 m';
-    if (meters < 1000) return `${meters} m`;
+    if (!meters || meters <= 0) return '0 m';
+    if (meters < 1000) return `${Math.round(meters)} m`;
     return `${(meters / 1000).toFixed(2)} km`;
   };
+
+  const distanceKm = delivery.metrics?.totalDistance ?? delivery.mileage ?? 0;
 
   return (
     <div
@@ -47,9 +51,11 @@ export default function ActiveDeliveryCard({ delivery, isSelected, onSelect, onS
     >
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
-          <div className={`w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-bold shadow-sm ${
-            isSelected ? 'ring-2 ring-red-500 ring-offset-1' : ''
-          } ${getColor(delivery.name)}`}>
+          <div
+            className={`w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-bold shadow-sm ${
+              isSelected ? 'ring-2 ring-red-500 ring-offset-1' : ''
+            } ${getColor(delivery.name)}`}
+          >
             {getInitials(delivery.name)}
           </div>
           <div>
@@ -57,8 +63,12 @@ export default function ActiveDeliveryCard({ delivery, isSelected, onSelect, onS
             <p className="text-xs text-gray-500">{delivery.employeeId}</p>
           </div>
         </div>
-        <span className="px-2 py-1 bg-green-100 text-green-700 text-xs font-medium rounded-full flex items-center gap-1">
-          <span className={`w-1.5 h-1.5 rounded-full ${online ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}`} />
+        <span
+          className={`px-2 py-1 text-xs font-medium rounded-full flex items-center gap-1 ${
+            online ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-800'
+          }`}
+        >
+          <span className={`w-1.5 h-1.5 rounded-full ${online ? 'bg-green-500 animate-pulse' : 'bg-amber-500'}`} />
           {online ? 'Activo' : 'Sin señal'}
         </span>
       </div>
@@ -67,7 +77,7 @@ export default function ActiveDeliveryCard({ delivery, isSelected, onSelect, onS
         <div className="text-center p-2 bg-gray-50 rounded-lg">
           <Route className="w-4 h-4 text-gray-400 mx-auto mb-1" />
           <p className="text-xs font-semibold text-gray-900">
-            {formatDistance((delivery.metrics?.totalDistance || 0) * 1000)}
+            {formatDistance(distanceKm * 1000)}
           </p>
           <p className="text-[10px] text-gray-500">Distancia</p>
         </div>
@@ -85,7 +95,6 @@ export default function ActiveDeliveryCard({ delivery, isSelected, onSelect, onS
         </div>
       </div>
 
-      {/* Battery + GPS signal row */}
       {(delivery.location?.batteryLevel != null || delivery.location?.accuracy != null) && (
         <div className="flex items-center gap-3 mb-2 px-1">
           {delivery.location?.batteryLevel != null && (() => {
@@ -96,9 +105,9 @@ export default function ActiveDeliveryCard({ delivery, isSelected, onSelect, onS
             return (
               <span className={`text-xs font-medium flex items-center gap-1 ${color}`}>
                 <svg width="22" height="12" viewBox="0 0 22 12" fill="none" xmlns="http://www.w3.org/2000/svg">
-                  <rect x="0.5" y="0.5" width="19" height="11" rx="2" stroke="currentColor" strokeWidth="1.2"/>
-                  <rect x="2" y="2" width={fillW} height="8" rx="1" fill={fillColor}/>
-                  <path d="M20 4v4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+                  <rect x="0.5" y="0.5" width="19" height="11" rx="2" stroke="currentColor" strokeWidth="1.2" />
+                  <rect x="2" y="2" width={fillW} height="8" rx="1" fill={fillColor} />
+                  <path d="M20 4v4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
                 </svg>
                 {b}%
               </span>

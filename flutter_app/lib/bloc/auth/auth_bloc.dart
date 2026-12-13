@@ -2,6 +2,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:equatable/equatable.dart';
 import '../../models/user.dart';
 import '../../services/api_service.dart';
+import '../../services/foreground_service.dart';
 import '../../services/storage_service.dart';
 
 // Events
@@ -72,21 +73,51 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
 
   Future<void> _onAppStarted(AppStarted event, Emitter<AuthState> emit) async {
     emit(AuthLoading());
-    
+
     try {
       final token = await _storageService.getToken();
-      
-      if (token != null) {
+      final refreshToken = await _storageService.getRefreshToken();
+      final cachedUser = await _storageService.getUser();
+
+      if (token != null && token.isNotEmpty) {
         final response = await _apiService.getMe();
-        
+
         if (response.success && response.data != null) {
+          final currentToken = await _storageService.getToken() ?? token;
+          final currentRefresh =
+              await _storageService.getRefreshToken() ?? refreshToken;
           final refreshedUser = response.data!.copyWith(
-            token: token,
-            refreshToken: await _storageService.getRefreshToken(),
+            token: currentToken,
+            refreshToken: currentRefresh,
           );
           await _storageService.saveUser(refreshedUser);
+          await DeliveryForegroundService.syncState(
+            userId: refreshedUser.id,
+            token: currentToken,
+            refreshToken: currentRefresh,
+            deliveryName: refreshedUser.name,
+          );
           emit(AuthAuthenticated(refreshedUser));
-        } else if (await _apiService.refreshSession()) {
+          return;
+        }
+
+        // Preserve offline session instead of wiping login during temporary signal loss
+        if (response.isNetworkError && cachedUser != null) {
+          final hydrated = cachedUser.copyWith(
+            token: token,
+            refreshToken: refreshToken,
+          );
+          await DeliveryForegroundService.syncState(
+            userId: hydrated.id,
+            token: token,
+            refreshToken: refreshToken,
+            deliveryName: hydrated.name,
+          );
+          emit(AuthAuthenticated(hydrated));
+          return;
+        }
+
+        if (await _apiService.refreshSession()) {
           final refreshed = await _apiService.getMe();
           if (refreshed.success && refreshed.data != null) {
             final storedToken = await _storageService.getToken();
@@ -97,19 +128,24 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
             );
             await _storageService.saveUser(refreshedUser);
             emit(AuthAuthenticated(refreshedUser));
-          } else {
-            await _storageService.clearAll();
-            emit(const AuthUnauthenticated());
+            return;
           }
-        } else {
-          await _storageService.clearAll();
-          emit(const AuthUnauthenticated());
         }
+
+        await DeliveryForegroundService.clearState();
+        await _storageService.clearAll();
+        emit(const AuthUnauthenticated());
       } else {
         emit(const AuthUnauthenticated());
       }
-    } catch (e) {
-      emit(const AuthUnauthenticated());
+    } catch (_) {
+      final cachedUser = await _storageService.getUser();
+      final token = await _storageService.getToken();
+      if (cachedUser != null && token != null && token.isNotEmpty) {
+        emit(AuthAuthenticated(cachedUser.copyWith(token: token)));
+      } else {
+        emit(const AuthUnauthenticated());
+      }
     }
   }
 
@@ -118,28 +154,28 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     Emitter<AuthState> emit,
   ) async {
     emit(AuthLoading());
-    
+
     try {
       final response = await _apiService.login(
         employeeId: event.employeeId,
         password: event.password,
       );
-      
+
       if (response.success && response.data != null) {
         await _storageService.saveUser(response.data!);
-        
+
         if (response.data!.token != null) {
           await _storageService.saveToken(response.data!.token!);
         }
         if (response.data!.refreshToken != null) {
           await _storageService.saveRefreshToken(response.data!.refreshToken!);
         }
-        
+
         emit(AuthAuthenticated(response.data!));
       } else {
         emit(AuthUnauthenticated(error: response.error ?? 'Error de login'));
       }
-    } catch (e) {
+    } catch (_) {
       emit(const AuthUnauthenticated(error: 'Error de conexión'));
     }
   }
@@ -149,6 +185,9 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     Emitter<AuthState> emit,
   ) async {
     emit(AuthLoading());
+    _apiService.invalidateCache();
+    await DeliveryForegroundService.clearState();
+    await DeliveryForegroundService.stop();
     await _storageService.clearAll();
     emit(const AuthUnauthenticated());
   }

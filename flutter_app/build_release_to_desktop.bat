@@ -2,9 +2,26 @@
 setlocal
 set "EXIT_CODE=0"
 
-set "FLUTTER_ROOT=C:\Users\franc\Desktop\Desarrollo\FLUTTER\flutter_git"
-set "JAVA_HOME=C:\Users\franc\Desktop\Desarrollo\FLUTTER\jdk-17.0.2"
-set "ANDROID_HOME=C:\Users\franc\Desktop\Desarrollo\FLUTTER\cmdline-tools"
+if exist "D:\Desarrollo\FLUTTER\flutter_341\bin\flutter.bat" (
+  set "FLUTTER_ROOT=D:\Desarrollo\FLUTTER\flutter_341"
+) else if exist "D:\Desarrollo\FLUTTER\flutter_git\bin\flutter.bat" (
+  set "FLUTTER_ROOT=D:\Desarrollo\FLUTTER\flutter_git"
+) else (
+  set "FLUTTER_ROOT=C:\Users\%USERNAME%\Desktop\Desarrollo\FLUTTER\flutter_git"
+)
+
+if exist "D:\Desarrollo\FLUTTER\jdk-17.0.2\bin\java.exe" (
+  set "JAVA_HOME=D:\Desarrollo\FLUTTER\jdk-17.0.2"
+) else (
+  set "JAVA_HOME=C:\Users\%USERNAME%\Desktop\Desarrollo\FLUTTER\jdk-17.0.2"
+)
+
+if exist "D:\Desarrollo\FLUTTER\cmdline-tools" (
+  set "ANDROID_HOME=D:\Desarrollo\FLUTTER\cmdline-tools"
+) else (
+  set "ANDROID_HOME=C:\Users\%USERNAME%\Desktop\Desarrollo\FLUTTER\cmdline-tools"
+)
+
 set "ANDROID_SDK_ROOT=%ANDROID_HOME%"
 set "PUB_CACHE=D:\FlutterCache\Pub"
 set "GRADLE_USER_HOME=D:\FlutterCache\Gradle"
@@ -15,6 +32,13 @@ if not exist "%FLUTTER_ROOT%\bin\flutter.bat" (
   pause
   exit /b 1
 )
+
+if exist "D:\DesdeC\hermes\tools\git-2.53.0+3-win32-x64\cmd\git.exe" (
+  set "PATH=D:\DesdeC\hermes\tools\git-2.53.0+3-win32-x64\cmd;%PATH%"
+)
+set "GIT_CONFIG_COUNT=1"
+set "GIT_CONFIG_KEY_0=safe.directory"
+set "GIT_CONFIG_VALUE_0=*"
 
 if exist "%JAVA_HOME%\bin" set "PATH=%JAVA_HOME%\bin;%PATH%"
 if exist "%ANDROID_HOME%\platform-tools" set "PATH=%ANDROID_HOME%\platform-tools;%PATH%"

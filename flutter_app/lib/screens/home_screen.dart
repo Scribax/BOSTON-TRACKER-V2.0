@@ -1,19 +1,24 @@
-import 'dart:ui' show FontFeature;
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
+
 import '../bloc/auth/auth_bloc.dart';
 import '../config/theme.dart';
-import '../services/api_service.dart';
-import '../services/storage_service.dart';
-import '../services/socket_service.dart';
-import '../services/location_service.dart';
-import '../services/destination_service.dart';
+import '../models/delivery_destination.dart';
 import '../models/trip.dart';
 import '../models/user.dart';
-import '../models/delivery_destination.dart';
+import '../services/api_service.dart';
+import '../services/app_session.dart';
+import '../services/destination_service.dart';
+import '../services/foreground_service.dart';
+import '../services/location_service.dart';
+import '../services/socket_service.dart';
+import '../services/storage_service.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -23,20 +28,29 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
-  final _socketService = SocketService();
-  LocationService? _locationService;
-  DestinationService? _destinationService;
-  late StorageService _storageService;
-  late ApiService _apiService;
+  AppSession get _session => AppSession.instance;
+  SocketService get _socketService => _session.socketService;
+  LocationService get _locationService => _session.locationService;
+  DestinationService get _destinationService => _session.destinationService;
+  StorageService get _storageService => _session.storageService;
+  ApiService get _apiService => _session.apiService;
+
   Trip? _activeTrip;
   bool _isLoading = false;
-  String? _error;
+  bool _stoppedDialogOpen = false;
+  String? _gpsWarning;
+  TrackingReadiness? _readiness;
   TripMetrics? _liveMetrics;
   DeliveryDestination? _lastDestination;
+
   StreamSubscription<TripMetrics>? _metricsSubscription;
   StreamSubscription<Map<String, dynamic>>? _socketSubscription;
   StreamSubscription<DeliveryDestination>? _destinationSubscription;
   StreamSubscription<void>? _unauthorizedSubscription;
+  StreamSubscription<String>? _tokenRefreshSubscription;
+  StreamSubscription<void>? _tripNotFoundSubscription;
+  StreamSubscription<void>? _bgTripStoppedSubscription;
+  StreamSubscription<String?>? _gpsWarningSubscription;
   Timer? _tripPollingTimer;
   Timer? _clockTimer;
   int _elapsedSeconds = 0;
@@ -56,17 +70,50 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _onAppResumed() async {
-    // Reconnect socket if it dropped while in background
+    await _refreshReadinessAndEnsureService();
+
     if (!_socketService.isConnected) {
       final user = await _storageService.getUser();
-      if (user != null && user.token != null) {
+      final token = await _storageService.getToken() ?? user?.token;
+      if (user != null && token != null && token.isNotEmpty) {
         _setupSocketListeners();
-        _socketService.connect(user.id, user.token!);
+        _socketService.connect(user.id, token);
       }
     }
-    // Immediately check if trip was stopped while app was in background
+
     if (_activeTrip != null) {
       _loadActiveTripSilently();
+    }
+  }
+
+  Future<void> _refreshReadinessAndEnsureService() async {
+    final readiness = await _locationService.getTrackingReadiness();
+    if (mounted) {
+      setState(() => _readiness = readiness);
+    }
+
+    if (readiness.locationWhenInUseGranted) {
+      final user = await _storageService.getUser();
+      final token = await _storageService.getToken() ?? user?.token;
+      final refreshToken =
+          await _storageService.getRefreshToken() ?? user?.refreshToken;
+      if (user != null) {
+        await DeliveryForegroundService.syncState(
+          userId: user.id,
+          token: token,
+          refreshToken: refreshToken,
+          deliveryName: user.name,
+          trackingActive: _activeTrip != null,
+        );
+        await DeliveryForegroundService.start(
+          title: _activeTrip != null
+              ? 'Boston Tracker — En ruta'
+              : 'Boston Tracker activo',
+          text: _activeTrip != null
+              ? 'Siguiendo a ${user.name}'
+              : 'Esperando viaje y destinos',
+        );
+      }
     }
   }
 
@@ -74,20 +121,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       final response = await _apiService.getActiveTrip();
       if (response.success && response.data == null && _activeTrip != null) {
-        _locationService?.stopTracking();
-        _tripPollingTimer?.cancel();
-        _clockTimer?.cancel();
         final trip = _activeTrip;
-        if (mounted) {
-          setState(() {
-            _activeTrip = null;
-            _liveMetrics = null;
-          });
-          _showTripStoppedDialog({
-            'totalMileage': trip?.mileage ?? 0,
-            'duration': trip?.duration ?? 0,
-          });
-        }
+        _handleRemoteTripStopped({
+          'totalMileage': _liveMetrics != null
+              ? _liveMetrics!.totalDistanceM / 1000
+              : (trip?.mileage ?? 0),
+          'duration': _liveMetrics != null
+              ? _liveMetrics!.totalTime ~/ 60
+              : (trip?.duration ?? 0),
+        });
       } else if (response.success && response.data != null) {
         if (mounted) setState(() => _activeTrip = response.data);
       }
@@ -95,37 +137,87 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _initServices() async {
-    _storageService = StorageService();
-    await _storageService.init();
-    _apiService = ApiService(_storageService);
-    _locationService = LocationService(_apiService);
-    _destinationService = DestinationService(_storageService);
-    await _destinationService!.init();
-    _destinationService!.bindAckEmitter((payload) {
-      _socketService.emit('deliveryDestinationAck', payload);
-    });
+    await _session.init();
     _setupSocketListeners();
 
-    _unauthorizedSubscription = _apiService.onUnauthorized.listen((_) {
-      _locationService?.stopTracking();
-      _destinationSubscription?.cancel();
+    _unauthorizedSubscription = _apiService.onUnauthorized.listen((_) async {
+      _locationService.stopTracking();
+      _tripPollingTimer?.cancel();
+      _clockTimer?.cancel();
+      await _destinationSubscription?.cancel();
       _socketService.disconnect();
-      _storageService.clearAll();
+      await DeliveryForegroundService.clearState();
+      await DeliveryForegroundService.stop();
+      await _storageService.clearAll();
       if (mounted) context.read<AuthBloc>().add(LogoutRequested());
     });
 
+    _tokenRefreshSubscription =
+        _apiService.onTokenRefreshed.listen((token) async {
+      _socketService.updateToken(token);
+      if (!_socketService.isConnected) {
+        final user = await _storageService.getUser();
+        if (user != null) {
+          _socketService.connect(user.id, token);
+        }
+      }
+    });
+
+    _tripNotFoundSubscription = _locationService.onTripNotFound.listen((_) {
+      if (_activeTrip != null) {
+        final trip = _activeTrip;
+        _handleRemoteTripStopped({
+          'totalMileage': _liveMetrics != null
+              ? _liveMetrics!.totalDistanceM / 1000
+              : (trip?.mileage ?? 0),
+          'duration': _liveMetrics != null
+              ? _liveMetrics!.totalTime ~/ 60
+              : (trip?.duration ?? 0),
+        });
+      }
+    });
+
+    _bgTripStoppedSubscription = _session.onBackgroundTripStopped.listen((_) {
+      if (_activeTrip != null) {
+        final trip = _activeTrip;
+        _handleRemoteTripStopped({
+          'totalMileage': trip?.mileage ?? 0,
+          'duration': trip?.duration ?? 0,
+        });
+      }
+    });
+
+    _gpsWarningSubscription = _locationService.gpsWarnings.listen((warning) {
+      if (mounted && _gpsWarning != warning) {
+        setState(() => _gpsWarning = warning);
+      }
+    });
+
     final user = await _storageService.getUser();
-    if (user != null && user.token != null) {
-      _socketService.connect(user.id, user.token!);
+    final token = await _storageService.getToken() ?? user?.token;
+    final refreshToken =
+        await _storageService.getRefreshToken() ?? user?.refreshToken;
+
+    if (user != null && token != null && token.isNotEmpty) {
+      _socketService.connect(user.id, token);
+      await DeliveryForegroundService.syncState(
+        userId: user.id,
+        token: token,
+        refreshToken: refreshToken,
+        deliveryName: user.name,
+      );
     }
-    _destinationSubscription = _destinationService?.destinations.listen((destination) {
+
+    _destinationSubscription =
+        _destinationService.destinations.listen((destination) {
       if (mounted) {
         setState(() => _lastDestination = destination);
       }
     });
-    _lastDestination = await (_destinationService?.getLastDestination() ?? Future.value(null));
-    
-    _loadActiveTrip();
+    _lastDestination = await _destinationService.getLastDestination();
+
+    await _refreshReadinessAndEnsureService();
+    await _loadActiveTrip();
   }
 
   void _setupSocketListeners() {
@@ -133,21 +225,33 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _socketSubscription = _socketService.events.listen((event) async {
       if (event['type'] == 'tripStopped') {
         final data = event['data'];
-        _locationService?.stopTracking();
-        _tripPollingTimer?.cancel();
-        _showTripStoppedDialog(data);
+        _handleRemoteTripStopped(
+            data is Map ? Map<String, dynamic>.from(data) : {});
       } else if (event['type'] == 'forceLogout') {
-        final reason = event['data']?['reason'] as String? ?? 'Tu cuenta fue desactivada.';
+        final reason = event['data']?['reason'] as String? ??
+            'Tu cuenta fue desactivada.';
         _forceLogout(reason);
       } else if (event['type'] == 'networkRestored') {
-        _locationService?.flushQueue();
+        _locationService.flushQueue();
       } else if (event['type'] == 'deliveryDestination') {
         final data = event['data'];
-        _destinationService?.handleIncomingPayload(Map<String, dynamic>.from(data));
-      } else if (event['type'] == 'deliveryDestinationAck') {
-        // Backend ACK handled by socket service; no extra UI needed here.
+        if (data is Map) {
+          _destinationService
+              .handleIncomingPayload(Map<String, dynamic>.from(data));
+        }
       }
     });
+  }
+
+  void _handleRemoteTripStopped(Map<String, dynamic> data) {
+    _locationService.stopTracking();
+    _tripPollingTimer?.cancel();
+    _clockTimer?.cancel();
+    DeliveryForegroundService.update(
+      title: 'Boston Tracker activo',
+      text: 'Esperando viaje y destinos',
+    );
+    _showTripStoppedDialog(data);
   }
 
   Future<void> _showMapsFallback(DeliveryDestination destination) async {
@@ -175,7 +279,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               onTap: () async {
                 Navigator.pop(sheetContext);
                 await Clipboard.setData(
-                  ClipboardData(text: '${destination.latitude}, ${destination.longitude}'),
+                  ClipboardData(
+                      text:
+                          '${destination.latitude}, ${destination.longitude}'),
                 );
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
@@ -191,8 +297,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _forceLogout(String reason) async {
-    _locationService?.stopTracking();
+    _locationService.stopTracking();
     _tripPollingTimer?.cancel();
+    _clockTimer?.cancel();
+    await DeliveryForegroundService.clearState();
+    await DeliveryForegroundService.stop();
     if (!mounted) return;
     setState(() {
       _activeTrip = null;
@@ -201,7 +310,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Row(
           children: [
             Icon(Icons.block, color: AppTheme.dangerColor),
@@ -213,7 +322,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         actions: [
           TextButton(
             onPressed: () {
-              Navigator.pop(context);
+              Navigator.pop(dialogContext);
               context.read<AuthBloc>().add(LogoutRequested());
             },
             child: const Text('Aceptar'),
@@ -230,10 +339,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _liveMetrics = null;
       });
     }
+    if (!mounted || _stoppedDialogOpen) return;
+    _stoppedDialogOpen = true;
+
+    final mileage = ((data['totalMileage'] ?? 0) as num).toDouble();
+    final durationMinutes = ((data['duration'] ?? 0) as num).toInt();
+
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Row(
           children: [
             Icon(Icons.stop_circle, color: AppTheme.dangerColor),
@@ -243,12 +358,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
         content: Text(
           'Tu viaje ha sido detenido desde el dashboard.\n\n'
-          'Distancia: ${((data['totalMileage'] ?? 0) as num).toStringAsFixed(2)} km\n'
-          'Duración: ${((data['duration'] ?? 0) as num).toInt() ~/ 60} min',
+          'Distancia: ${mileage.toStringAsFixed(2)} km\n'
+          'Duración: $durationMinutes min',
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () {
+              _stoppedDialogOpen = false;
+              Navigator.pop(dialogContext);
+            },
             child: const Text('Entendido'),
           ),
         ],
@@ -257,124 +375,205 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _loadActiveTrip() async {
-    setState(() => _isLoading = true);
-    
+    if (mounted) setState(() => _isLoading = true);
+
     try {
       final response = await _apiService.getActiveTrip();
-      
+
       if (response.success) {
-        setState(() {
-          _activeTrip = response.data;
-          _error = null;
-        });
-        
-        // If has active trip, resume tracking
+        if (mounted) {
+          setState(() {
+            _activeTrip = response.data;
+          });
+        }
+
         if (_activeTrip != null && _activeTrip!.isActive) {
           final user = await _storageService.getUser();
-          _startLocationTracking(deliveryName: user?.name);
+          await _refreshReadinessAndEnsureService();
+          _startLocationTracking(
+            deliveryName: user?.name,
+            initialDistanceKm: _activeTrip!.mileage,
+            initialStartTime: _activeTrip!.startTime,
+          );
         }
-      } else {
-        setState(() => _error = response.error);
       }
-    } catch (e) {
-      setState(() => _error = 'Error cargando viaje');
+    } catch (_) {
+      // Keep UI usable even if offline
     } finally {
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  Future<void> _configurePermissionsAndBattery() async {
+    final readiness = await _locationService.requestTrackingPermissions();
+    if (mounted) setState(() => _readiness = readiness);
+
+    if (!readiness.gpsEnabled) {
+      await Geolocator.openLocationSettings();
+    } else if (!readiness.locationAlwaysGranted) {
+      if (mounted) {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Ubicación en segundo plano'),
+            content: const Text(
+              'Para que el GPS no se corte al apagar la pantalla o usar Google Maps, '
+              'seleccioná "Permitir todo el tiempo" en Permisos -> Ubicación.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancelar'),
+              ),
+              ElevatedButton(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  openAppSettings();
+                },
+                child: const Text('Abrir Ajustes'),
+              ),
+            ],
+          ),
+        );
+      }
+    } else if (!readiness.batteryOptimizationIgnored) {
+      final granted =
+          await FlutterForegroundTask.requestIgnoreBatteryOptimization();
+      if (!granted) {
+        await FlutterForegroundTask.openIgnoreBatteryOptimizationSettings();
+      }
+    }
+    await _refreshReadinessAndEnsureService();
   }
 
   Future<void> _startTrip() async {
     setState(() => _isLoading = true);
-    
+
     try {
-      final response = await _apiService.startTrip();
-      
-      if (response.success && response.data != null) {
-        setState(() {
-          _activeTrip = response.data;
-          _error = null;
-        });
-        final user = await _storageService.getUser();
-        _startLocationTracking(deliveryName: user?.name);
-        
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: const Row(
-              children: [
-                Icon(Icons.gps_fixed, color: Colors.white, size: 20),
-                SizedBox(width: 10),
-                Expanded(child: Text('¡Viaje iniciado! GPS activo y enviando señal.')),
-              ],
+      // Ensure permissions & GPS are active before starting trip
+      final readiness = await _locationService.requestTrackingPermissions();
+      if (mounted) setState(() => _readiness = readiness);
+
+      if (!readiness.gpsEnabled) {
+        if (mounted) {
+          setState(() => _isLoading = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content:
+                  Text('Activá el GPS del teléfono para iniciar el viaje.'),
+              backgroundColor: AppTheme.dangerColor,
+              action: SnackBarAction(
+                label: 'Activar',
+                textColor: Colors.white,
+                onPressed: Geolocator.openLocationSettings,
+              ),
             ),
-            backgroundColor: AppTheme.successColor,
-            duration: const Duration(seconds: 4),
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          ),
-        );
-      } else {
-        setState(() => _error = response.error ?? 'Error iniciando viaje');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(response.error ?? 'Error iniciando viaje'),
-            backgroundColor: AppTheme.dangerColor,
-          ),
-        );
+          );
+        }
+        return;
       }
-    } catch (e) {
-      setState(() => _error = 'Error de conexión');
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Error de conexión'),
-          backgroundColor: AppTheme.dangerColor,
-        ),
+
+      if (!readiness.locationWhenInUseGranted) {
+        if (mounted) {
+          setState(() => _isLoading = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                  'Se necesita permiso de ubicación para iniciar el viaje.'),
+              backgroundColor: AppTheme.dangerColor,
+              action: SnackBarAction(
+                label: 'Permisos',
+                textColor: Colors.white,
+                onPressed: openAppSettings,
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      final initialPos = await _locationService.getCurrentQuickPosition();
+      final response = await _apiService.startTrip(
+        latitude: initialPos?.latitude,
+        longitude: initialPos?.longitude,
+        accuracy: initialPos?.accuracy,
       );
-    } finally {
-      setState(() => _isLoading = false);
-    }
-  }
 
-  Future<void> _stopTrip() async {
-    setState(() => _isLoading = true);
+      if (response.success && response.data != null) {
+        if (mounted) {
+          setState(() {
+            _activeTrip = response.data;
+          });
+        }
+        final user = await _storageService.getUser();
+        await _refreshReadinessAndEnsureService();
+        _startLocationTracking(
+          deliveryName: user?.name,
+          initialStartTime: response.data!.startTime,
+        );
 
-    _locationService?.stopTracking();
-
-    try {
-      final response = await _apiService.stopTrip();
-      
-      if (response.success) {
-        setState(() {
-          _activeTrip = null;
-          _error = null;
-          _liveMetrics = null;
-        });
-        
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Row(
+                children: [
+                  Icon(Icons.gps_fixed, color: Colors.white, size: 20),
+                  SizedBox(width: 10),
+                  Expanded(
+                      child:
+                          Text('¡Viaje iniciado! GPS activo y enviando señal.')),
+                ],
+              ),
+              backgroundColor: AppTheme.successColor,
+              duration: const Duration(seconds: 4),
+              behavior: SnackBarBehavior.floating,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10)),
+            ),
+          );
+        }
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(response.error ?? 'Error iniciando viaje'),
+              backgroundColor: AppTheme.dangerColor,
+            ),
+          );
+        }
+      }
+    } catch (_) {
+      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Viaje completado'),
-            backgroundColor: AppTheme.successColor,
-          ),
-        );
-      } else {
-        setState(() => _error = response.error);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(response.error ?? 'Error deteniendo viaje'),
+            content: Text('Error de conexión'),
             backgroundColor: AppTheme.dangerColor,
           ),
         );
       }
-    } catch (e) {
-      setState(() => _error = 'Error de conexión');
     } finally {
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
-  void _startLocationTracking({String? deliveryName}) {
+  void _startLocationTracking({
+    String? deliveryName,
+    double initialDistanceKm = 0.0,
+    DateTime? initialStartTime,
+  }) {
     _metricsSubscription?.cancel();
-    _locationService?.startTracking(deliveryName: deliveryName);
-    _metricsSubscription = _locationService?.metrics.listen((metrics) {
+    _locationService.startTracking(
+      deliveryName: deliveryName,
+      initialDistanceKm: initialDistanceKm,
+      initialStartTime: initialStartTime,
+    );
+    DeliveryForegroundService.start(
+      title: 'Boston Tracker — En ruta',
+      text: deliveryName != null
+          ? 'Siguiendo a $deliveryName'
+          : 'Seguimiento activo',
+    );
+    _metricsSubscription = _locationService.metrics.listen((metrics) {
       if (mounted) {
         setState(() => _liveMetrics = metrics);
       }
@@ -388,22 +587,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _activeTrip != null) {
         setState(() {
-          _elapsedSeconds = DateTime.now().difference(_activeTrip!.startTime).inSeconds;
+          _elapsedSeconds =
+              DateTime.now().difference(_activeTrip!.startTime).inSeconds;
         });
       }
     });
-    // Set immediately so the UI shows the correct value right away
     if (_activeTrip != null) {
-      _elapsedSeconds = DateTime.now().difference(_activeTrip!.startTime).inSeconds;
+      _elapsedSeconds =
+          DateTime.now().difference(_activeTrip!.startTime).inSeconds;
     }
   }
 
   String get _elapsedFormatted {
-    final h = _elapsedSeconds ~/ 3600;
-    final m = (_elapsedSeconds % 3600) ~/ 60;
-    final s = _elapsedSeconds % 60;
-    if (h > 0) return '${h}h ${m.toString().padLeft(2,'0')}m';
-    return '${m.toString().padLeft(2,'0')}:${s.toString().padLeft(2,'0')}';
+    final safeSeconds = _elapsedSeconds < 0 ? 0 : _elapsedSeconds;
+    final h = safeSeconds ~/ 3600;
+    final m = (safeSeconds % 3600) ~/ 60;
+    final s = safeSeconds % 60;
+    if (h > 0) return '${h}h ${m.toString().padLeft(2, '0')}m';
+    return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
   }
 
   void _startTripPolling() {
@@ -412,35 +613,33 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final DateTime startedAt = DateTime.now();
     _tripPollingTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
       if (!mounted || _activeTrip == null) return;
-      // Grace period: ignore first 30s to avoid false positives during startup
       if (DateTime.now().difference(startedAt).inSeconds < 30) return;
       try {
         final response = await _apiService.getActiveTrip();
         if (response.success && response.data == null) {
-          // Only stop if the trip that disappeared is the one we started
           if (_activeTrip?.id != trackedTripId) return;
-          _locationService?.stopTracking();
-          _tripPollingTimer?.cancel();
-          if (mounted) {
-            final trip = _activeTrip;
-            setState(() {
-              _activeTrip = null;
-              _liveMetrics = null;
-            });
-            _showTripStoppedDialog({
-              'totalMileage': trip?.mileage ?? 0,
-              'duration': trip?.duration ?? 0,
-            });
-          }
+          final trip = _activeTrip;
+          _handleRemoteTripStopped({
+            'totalMileage': _liveMetrics != null
+                ? _liveMetrics!.totalDistanceM / 1000
+                : (trip?.mileage ?? 0),
+            'duration': _liveMetrics != null
+                ? _liveMetrics!.totalTime ~/ 60
+                : (trip?.duration ?? 0),
+          });
         }
       } catch (_) {}
     });
   }
 
   void _logout() async {
-    _locationService?.stopTracking();
+    _locationService.stopTracking();
+    _tripPollingTimer?.cancel();
+    _clockTimer?.cancel();
     _socketService.disconnect();
-    context.read<AuthBloc>().add(LogoutRequested());
+    await DeliveryForegroundService.clearState();
+    await DeliveryForegroundService.stop();
+    if (mounted) context.read<AuthBloc>().add(LogoutRequested());
   }
 
   @override
@@ -459,7 +658,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               IconButton(
                 icon: const Icon(Icons.logout),
                 onPressed: _activeTrip != null ? null : _logout,
-                tooltip: _activeTrip != null ? 'No podés cerrar sesión durante un viaje' : 'Cerrar sesión',
+                tooltip: _activeTrip != null
+                    ? 'No podés cerrar sesión durante un viaje'
+                    : 'Cerrar sesión',
               ),
             ],
           ),
@@ -471,7 +672,87 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildReadinessBanner() {
+    final r = _readiness;
+    if (r == null || r.isFullyOptimized) return const SizedBox.shrink();
+
+    final issues = <String>[];
+    if (!r.gpsEnabled) issues.add('GPS apagado');
+    if (!r.locationWhenInUseGranted) {
+      issues.add('Falta permiso de ubicación');
+    } else if (!r.locationAlwaysGranted) {
+      issues.add('Ubicación solo "Al usar" (se corta al bloquear pantalla)');
+    }
+    if (!r.batteryOptimizationIgnored) {
+      issues.add('Optimización de batería activa (Android puede cerrar la app)');
+    }
+    if (!r.notificationGranted) {
+      issues.add('Notificaciones desactivadas');
+    }
+
+    return Card(
+      color: Colors.amber.shade50,
+      margin: const EdgeInsets.only(bottom: 16),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: Colors.amber.shade300),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.warning_amber_rounded,
+                    color: Colors.amber.shade900, size: 22),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Configuración recomendada para GPS continuo',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      color: Colors.amber.shade900,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            ...issues.map(
+              (issue) => Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(
+                  '• $issue',
+                  style: TextStyle(fontSize: 12, color: Colors.amber.shade900),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                onPressed: _configurePermissionsAndBattery,
+                icon: const Icon(Icons.settings, size: 18),
+                label: const Text('Configurar ahora'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.amber.shade800,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildContent(User? user) {
+    final avatarInitial =
+        (user != null && user.name.isNotEmpty) ? user.name[0].toUpperCase() : 'D';
+
     return Padding(
       padding: const EdgeInsets.all(16),
       child: SingleChildScrollView(
@@ -479,7 +760,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-          // Welcome Card
+            // Welcome Card
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -488,7 +769,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     CircleAvatar(
                       backgroundColor: AppTheme.primaryColor,
                       child: Text(
-                        user?.name.substring(0, 1).toUpperCase() ?? 'D',
+                        avatarInitial,
                         style: const TextStyle(color: Colors.white),
                       ),
                     ),
@@ -503,9 +784,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           ),
                           Text(
                             user?.employeeId ?? '',
-                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: AppTheme.textSecondary,
-                            ),
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(
+                                  color: AppTheme.textSecondary,
+                                ),
                           ),
                         ],
                       ),
@@ -514,21 +798,54 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ),
             ),
-            
-            const SizedBox(height: 24),
+
+            const SizedBox(height: 16),
+
+            _buildReadinessBanner(),
+
+            if (_gpsWarning != null) ...[
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 12),
+                padding:
+                    const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade50,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.red.shade200),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.gps_off, color: Colors.red.shade700, size: 18),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _gpsWarning!,
+                        style: TextStyle(
+                            color: Colors.red.shade800,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
 
             if (_lastDestination != null) ...[
               Card(
                 color: Colors.blue.shade50,
                 child: ListTile(
                   leading: const Icon(Icons.place, color: Colors.blue),
-                  title: Text(_lastDestination!.label ?? 'Última ubicación asignada'),
+                  title: Text(
+                      _lastDestination!.label ?? 'Última ubicación asignada'),
                   subtitle: Text(
                     '${_lastDestination!.latitude.toStringAsFixed(5)}, ${_lastDestination!.longitude.toStringAsFixed(5)}',
                   ),
                   trailing: ElevatedButton(
                     onPressed: () async {
-                      final opened = await _destinationService?.openInMaps(_lastDestination!) ?? false;
+                      final opened = await _destinationService
+                          .openInMaps(_lastDestination!);
                       if (!opened) {
                         await _showMapsFallback(_lastDestination!);
                       }
@@ -539,7 +856,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 16),
             ],
-            
+
             // Trip Status
             if (_activeTrip != null) ...[
               Text(
@@ -551,7 +868,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               const SizedBox(height: 16),
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+                padding:
+                    const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
                 decoration: BoxDecoration(
                   color: Colors.orange.shade50,
                   borderRadius: BorderRadius.circular(12),
@@ -559,7 +877,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
                 child: Row(
                   children: [
-                    Icon(Icons.info_outline, color: Colors.orange.shade700, size: 20),
+                    Icon(Icons.info_outline,
+                        color: Colors.orange.shade700, size: 20),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
@@ -574,9 +893,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ),
             ] else ...[
-              // No active trip
               SizedBox(
-                height: MediaQuery.of(context).size.height * 0.55,
+                height: MediaQuery.of(context).size.height * 0.45,
                 child: Center(
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -584,21 +902,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       Icon(
                         Icons.local_shipping,
                         size: 80,
-                        color: AppTheme.textSecondary.withOpacity(0.5),
+                        color: AppTheme.textSecondary.withValues(alpha: 0.5),
                       ),
                       const SizedBox(height: 16),
                       Text(
                         'No hay viaje activo',
-                        style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                          color: AppTheme.textSecondary,
-                        ),
+                        style:
+                            Theme.of(context).textTheme.headlineSmall?.copyWith(
+                                  color: AppTheme.textSecondary,
+                                ),
                       ),
                       const SizedBox(height: 8),
                       Text(
                         'Presiona el botón para iniciar',
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: AppTheme.textSecondary,
-                        ),
+                              color: AppTheme.textSecondary,
+                            ),
                       ),
                       const SizedBox(height: 32),
                       SizedBox(
@@ -632,26 +951,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final distanceStr = distanceKm >= 1
         ? '${distanceKm.toStringAsFixed(2)} km'
         : '${(_liveMetrics?.totalDistanceM ?? ((_activeTrip?.mileage ?? 0) * 1000).round())} m';
-    final speedStr = '${_liveMetrics?.currentSpeed ?? _activeTrip?.averageSpeed.round() ?? 0} km/h';
-    final durationSec = _liveMetrics?.totalTime ?? _activeTrip?.duration ?? 0;
-    final durationStr = durationSec >= 3600
-        ? '${durationSec ~/ 3600}h ${(durationSec % 3600) ~/ 60}m'
-        : durationSec >= 60
-            ? '${durationSec ~/ 60}m ${durationSec % 60}s'
-            : '${durationSec}s';
+    final speedStr =
+        '${_liveMetrics?.currentSpeed ?? _activeTrip?.averageSpeed.round() ?? 0} km/h';
 
     return Card(
-      color: AppTheme.successColor.withOpacity(0.1),
+      color: AppTheme.successColor.withValues(alpha: 0.1),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           children: [
-            // Live clock
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(vertical: 10),
               decoration: BoxDecoration(
-                color: AppTheme.successColor.withOpacity(0.15),
+                color: AppTheme.successColor.withValues(alpha: 0.15),
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Column(
@@ -665,7 +978,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       letterSpacing: 2,
                     ),
                   ),
-                  const Text('Tiempo transcurrido', style: TextStyle(fontSize: 12, color: Colors.black54)),
+                  const Text('Tiempo transcurrido',
+                      style: TextStyle(fontSize: 12, color: Colors.black54)),
                 ],
               ),
             ),
@@ -711,6 +1025,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ),
             ],
+            if (_locationService.queuedOfflineCount > 0) ...[
+              const SizedBox(height: 10),
+              Text(
+                'Puntos pendientes por sincronizar: ${_locationService.queuedOfflineCount}',
+                style: TextStyle(fontSize: 12, color: Colors.orange.shade800),
+              ),
+            ],
           ],
         ),
       ),
@@ -725,15 +1046,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         Text(
           value,
           style: Theme.of(context).textTheme.titleLarge?.copyWith(
-            fontWeight: FontWeight.bold,
-            color: AppTheme.successColor,
-          ),
+                fontWeight: FontWeight.bold,
+                color: AppTheme.successColor,
+              ),
         ),
         Text(
           label,
           style: Theme.of(context).textTheme.bodySmall?.copyWith(
-            color: AppTheme.textSecondary,
-          ),
+                color: AppTheme.textSecondary,
+              ),
         ),
       ],
     );
@@ -746,11 +1067,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _socketSubscription?.cancel();
     _destinationSubscription?.cancel();
     _unauthorizedSubscription?.cancel();
+    _tokenRefreshSubscription?.cancel();
+    _tripNotFoundSubscription?.cancel();
+    _bgTripStoppedSubscription?.cancel();
+    _gpsWarningSubscription?.cancel();
     _tripPollingTimer?.cancel();
     _clockTimer?.cancel();
-    _locationService?.dispose();
-    _socketService.dispose();
-    _apiService.dispose();
     super.dispose();
   }
 }

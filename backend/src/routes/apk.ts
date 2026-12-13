@@ -113,7 +113,7 @@ router.post('/send-whatsapp', authenticate, authorize('admin'), async (
     }
 
     const cleanPhone = phoneNumber.replace(/[^\d+]/g, '');
-    const apkUrl = `http://${req.get('host')}/apk/boston-tracker-latest.apk`;
+    const apkUrl = `${req.protocol}://${req.get('host')}/api/apk/download/latest`;
 
     const message = customMessage || `Hola ${deliveryName || ''}! Descarga la app BOSTON Tracker: ${apkUrl}`;
     const whatsappUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;

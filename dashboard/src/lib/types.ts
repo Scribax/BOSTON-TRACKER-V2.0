@@ -61,6 +61,7 @@ export interface ActiveDelivery {
   employeeId: string;
   tripId: string;
   startTime: string;
+  mileage?: number;
   lastSeenAt?: string | null;
   isOnline?: boolean;
   location: LocationUpdate | null;

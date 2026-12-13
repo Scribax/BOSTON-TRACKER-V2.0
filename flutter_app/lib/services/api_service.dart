@@ -4,36 +4,42 @@ import 'package:logger/logger.dart';
 import '../config/api_config.dart';
 import '../models/user.dart';
 import '../models/trip.dart';
+import 'foreground_service.dart';
 import 'storage_service.dart';
 
 class ApiService {
   final StorageService _storage;
   late final Dio _dio;
+  late final Dio _refreshDio;
   final Logger _logger = Logger();
   User? _cachedUser;
   final _unauthorizedController = StreamController<void>.broadcast();
-  bool _refreshingToken = false;
+  final _tokenRefreshController = StreamController<String>.broadcast();
+  Completer<bool>? _refreshCompleter;
+  bool _lastRefreshWasNetworkError = false;
 
   Stream<void> get onUnauthorized => _unauthorizedController.stream;
+  Stream<String> get onTokenRefreshed => _tokenRefreshController.stream;
 
   static String get baseUrl => ApiConfig.baseUrl;
 
   ApiService(this._storage) {
-    _dio = Dio(BaseOptions(
+    final options = BaseOptions(
       baseUrl: baseUrl,
       connectTimeout: const Duration(seconds: 10),
       receiveTimeout: const Duration(seconds: 20),
-      headers: {
+      headers: const {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
       },
-    ));
+    );
+    _dio = Dio(options);
+    _refreshDio = Dio(options);
 
-    // Add interceptors
     _dio.interceptors.add(InterceptorsWrapper(
       onRequest: (options, handler) async {
         final token = await _storage.getToken();
-        if (token != null) {
+        if (token != null && token.isNotEmpty) {
           options.headers['Authorization'] = 'Bearer $token';
         }
         _logger.d('Request: ${options.method} ${options.path}');
@@ -44,37 +50,51 @@ class ApiService {
         return handler.next(response);
       },
       onError: (error, handler) {
-        _handleError(error, handler);
+        _handleErrorAsync(error, handler);
       },
     ));
   }
 
-  void _handleError(DioException error, ErrorInterceptorHandler handler) {
-    _handleErrorAsync(error, handler);
+  bool _isAuthEndpoint(String path) {
+    return path.contains('/auth/login') || path.contains('/auth/refresh');
   }
 
-  Future<void> _handleErrorAsync(DioException error, ErrorInterceptorHandler handler) async {
+  Future<void> _handleErrorAsync(
+      DioException error, ErrorInterceptorHandler handler) async {
     final statusCode = error.response?.statusCode;
-    if (statusCode == 401) {
-      final requestOptions = error.requestOptions;
-      final alreadyRetried = requestOptions.extra['retried_after_refresh'] == true;
+    final requestOptions = error.requestOptions;
+
+    if (statusCode == 401 && !_isAuthEndpoint(requestOptions.path)) {
+      _logger.w(
+          'HTTP 401 on ${requestOptions.method} ${requestOptions.path}; trying refresh');
+      final alreadyRetried =
+          requestOptions.extra['retried_after_refresh'] == true;
       if (!alreadyRetried && await refreshSession()) {
         try {
           requestOptions.extra['retried_after_refresh'] = true;
           final token = await _storage.getToken();
-          if (token != null) {
+          if (token != null && token.isNotEmpty) {
             requestOptions.headers['Authorization'] = 'Bearer $token';
           }
           final retryResponse = await _dio.fetch(requestOptions);
+          _logger.i(
+              'Request recovered after token refresh: ${requestOptions.path}');
           handler.resolve(retryResponse);
           return;
-        } catch (_) {
-          // Fall through to unauthorized handling below.
-        }
+        } on DioException catch (retryError) {
+          if (retryError.response?.statusCode != 401) {
+            handler.next(retryError);
+            return;
+          }
+        } catch (_) {}
       }
 
-      _cachedUser = null;
-      _unauthorizedController.add(null);
+      // Only force logout when auth itself is rejected, not on transient network drop.
+      if (!_lastRefreshWasNetworkError) {
+        _cachedUser = null;
+        _logger.e('Unauthorized after refresh attempt; emitting logout');
+        _unauthorizedController.add(null);
+      }
       handler.next(error);
       return;
     }
@@ -96,28 +116,37 @@ class ApiService {
         'password': password,
       });
 
-      if (response.data['success'] == true) {
+      if (response.data is Map && response.data['success'] == true) {
         final inner = response.data['data'] ?? {};
-        final token = inner['token'];
-        final refreshToken = inner['refreshToken'];
+        final token = inner['token'] as String?;
+        final refreshToken = inner['refreshToken'] as String?;
         final userJson = inner['user'] ?? inner;
         final user = User.fromJson({
           ...Map<String, dynamic>.from(userJson),
           'token': token,
           'refreshToken': refreshToken,
         });
-        
+
         if (token != null) {
           await _storage.saveToken(token);
+          _tokenRefreshController.add(token);
         }
         if (refreshToken != null) {
           await _storage.saveRefreshToken(refreshToken);
         }
-        
+        await _storage.saveUser(user);
+        _cachedUser = user;
+        await DeliveryForegroundService.syncState(
+          userId: user.id,
+          token: token,
+          refreshToken: refreshToken,
+          deliveryName: user.name,
+        );
+
         return ApiResponse.success(user);
       } else {
         return ApiResponse.error(
-          response.data['message'] ?? 'Error en login',
+          response.data?['message']?.toString() ?? 'Error en login',
         );
       }
     } on DioException catch (e) {
@@ -131,7 +160,7 @@ class ApiService {
     try {
       final response = await _dio.get('/auth/me');
 
-      if (response.data['success'] == true) {
+      if (response.data is Map && response.data['success'] == true) {
         final inner = response.data['data'];
         final userJson = inner is Map && inner.containsKey('user')
             ? inner['user']
@@ -139,7 +168,8 @@ class ApiService {
         final user = User.fromJson(Map<String, dynamic>.from(userJson));
         return ApiResponse.success(user);
       } else {
-        return ApiResponse.error(response.data['message'] ?? 'Error');
+        return ApiResponse.error(
+            response.data?['message']?.toString() ?? 'Error');
       }
     } on DioException catch (e) {
       return _handleDioError<User>(e);
@@ -149,42 +179,35 @@ class ApiService {
   }
 
   // Trips
-  Future<ApiResponse<Trip>> startTrip() async {
+  Future<ApiResponse<Trip>> startTrip({
+    double? latitude,
+    double? longitude,
+    double? accuracy,
+  }) async {
     try {
       final user = await getCachedUser();
       if (user == null) {
         return ApiResponse.error('Usuario no autenticado');
       }
 
-      final response = await _dio.post('/deliveries/${user.id}/start');
+      final response = await _dio.post(
+        '/deliveries/${user.id}/start',
+        data: {
+          if (latitude != null && longitude != null) ...{
+            'latitude': latitude,
+            'longitude': longitude,
+            if (accuracy != null) 'accuracy': accuracy,
+          }
+        },
+      );
 
-      if (response.data['success'] == true) {
-        final trip = Trip.fromJson(response.data['data']);
+      if (response.data is Map && response.data['success'] == true) {
+        final trip =
+            Trip.fromJson(Map<String, dynamic>.from(response.data['data']));
         return ApiResponse.success(trip);
       } else {
-        return ApiResponse.error(response.data['message'] ?? 'Error iniciando viaje');
-      }
-    } on DioException catch (e) {
-      return _handleDioError<Trip>(e);
-    } catch (e) {
-      return ApiResponse.error('Error de conexión');
-    }
-  }
-
-  Future<ApiResponse<Trip>> stopTrip() async {
-    try {
-      final user = await getCachedUser();
-      if (user == null) {
-        return ApiResponse.error('Usuario no autenticado');
-      }
-
-      final response = await _dio.post('/deliveries/${user.id}/stop');
-
-      if (response.data['success'] == true) {
-        final trip = Trip.fromJson(response.data['data']);
-        return ApiResponse.success(trip);
-      } else {
-        return ApiResponse.error(response.data['message'] ?? 'Error deteniendo viaje');
+        return ApiResponse.error(
+            response.data?['message']?.toString() ?? 'Error iniciando viaje');
       }
     } on DioException catch (e) {
       return _handleDioError<Trip>(e);
@@ -197,16 +220,17 @@ class ApiService {
     try {
       final response = await _dio.get('/deliveries/my-trip');
 
-      if (response.data['success'] == true) {
+      if (response.data is Map && response.data['success'] == true) {
         final inner = response.data['data'];
         final tripData = inner is Map ? (inner['trip'] ?? inner) : null;
-        if (tripData != null && tripData['id'] != null) {
+        if (tripData is Map && tripData['id'] != null) {
           final trip = Trip.fromJson(Map<String, dynamic>.from(tripData));
           return ApiResponse.success(trip);
         }
         return ApiResponse.success(null);
       } else {
-        return ApiResponse.error(response.data['message'] ?? 'Error');
+        return ApiResponse.error(
+            response.data?['message']?.toString() ?? 'Error');
       }
     } on DioException catch (e) {
       return _handleDioError<Trip?>(e);
@@ -222,11 +246,12 @@ class ApiService {
     double? speed,
     double? heading,
     int? batteryLevel,
+    DateTime? capturedAt,
   }) async {
     try {
       final user = await getCachedUser();
       if (user == null) {
-        return ApiResponse.error('Usuario no autenticado');
+        return ApiResponse.error('Usuario no autenticado', code: 401);
       }
 
       final response = await _dio.post(
@@ -238,14 +263,15 @@ class ApiService {
           if (speed != null) 'speed': speed,
           if (heading != null) 'heading': heading,
           if (batteryLevel != null) 'batteryLevel': batteryLevel,
-          'timestamp': DateTime.now().toIso8601String(),
+          'timestamp': (capturedAt ?? DateTime.now()).toIso8601String(),
         },
       );
 
-      if (response.data['success'] == true) {
+      if (response.data is Map && response.data['success'] == true) {
         return ApiResponse.success(null);
       } else {
-        return ApiResponse.error(response.data['message'] ?? 'Error');
+        return ApiResponse.error(
+            response.data?['message']?.toString() ?? 'Error');
       }
     } on DioException catch (e) {
       return _handleDioError<void>(e);
@@ -267,7 +293,7 @@ class ApiService {
     try {
       final user = await getCachedUser();
       if (user == null) {
-        return ApiResponse.error('Usuario no autenticado');
+        return ApiResponse.error('Usuario no autenticado', code: 401);
       }
 
       final response = await _dio.post(
@@ -285,10 +311,11 @@ class ApiService {
         },
       );
 
-      if (response.data['success'] == true) {
+      if (response.data is Map && response.data['success'] == true) {
         return ApiResponse.success(null);
       } else {
-        return ApiResponse.error(response.data['message'] ?? 'Error');
+        return ApiResponse.error(
+            response.data?['message']?.toString() ?? 'Error');
       }
     } on DioException catch (e) {
       return _handleDioError<void>(e);
@@ -303,43 +330,78 @@ class ApiService {
   }
 
   Future<bool> refreshSession() async {
-    if (_refreshingToken) return false;
-    _refreshingToken = true;
+    if (_refreshCompleter != null) {
+      _logger.d('Waiting for in-flight token refresh');
+      return _refreshCompleter!.future;
+    }
+
+    final completer = Completer<bool>();
+    _refreshCompleter = completer;
+    _lastRefreshWasNetworkError = false;
+
     try {
       final refreshToken = await _storage.getRefreshToken();
       if (refreshToken == null || refreshToken.isEmpty) {
+        _logger.w('Cannot refresh session: missing refresh token');
+        completer.complete(false);
         return false;
       }
 
-      final response = await _dio.post('/auth/refresh', data: {
+      _logger.i('Refreshing auth session...');
+      final response = await _refreshDio.post('/auth/refresh', data: {
         'refreshToken': refreshToken,
       });
 
-      if (response.data['success'] == true) {
+      if (response.data is Map && response.data['success'] == true) {
         final inner = response.data['data'] ?? {};
-        final token = inner['token'];
-        final newRefreshToken = inner['refreshToken'];
+        final token = inner['token'] as String?;
+        final newRefreshToken = inner['refreshToken'] as String?;
         final userJson = inner['user'] ?? inner;
         final user = User.fromJson({
           ...Map<String, dynamic>.from(userJson),
           'token': token,
           'refreshToken': newRefreshToken,
         });
+
         if (token != null) {
           await _storage.saveToken(token);
+          _tokenRefreshController.add(token);
         }
         if (newRefreshToken != null) {
           await _storage.saveRefreshToken(newRefreshToken);
         }
         await _storage.saveUser(user);
         _cachedUser = user;
+        await DeliveryForegroundService.syncState(
+          userId: user.id,
+          token: token,
+          refreshToken: newRefreshToken ?? refreshToken,
+          deliveryName: user.name,
+        );
+
+        _logger.i('Auth session refreshed successfully for ${user.employeeId}');
+        completer.complete(true);
         return true;
       }
+
+      _logger.w('Refresh endpoint returned success=false');
+      completer.complete(false);
       return false;
-    } on DioException catch (_) {
+    } on DioException catch (error) {
+      final code = error.response?.statusCode;
+      _lastRefreshWasNetworkError = code == null || code >= 500;
+      _logger.e(
+        'Refresh failed: ${code ?? 'network'} ${error.message}',
+        error: error,
+      );
+      completer.complete(false);
+      return false;
+    } catch (_) {
+      _lastRefreshWasNetworkError = true;
+      completer.complete(false);
       return false;
     } finally {
-      _refreshingToken = false;
+      _refreshCompleter = null;
     }
   }
 
@@ -353,20 +415,20 @@ class ApiService {
 
   void dispose() {
     _unauthorizedController.close();
+    _tokenRefreshController.close();
   }
 
   ApiResponse<T> _handleDioError<T>(DioException e) {
     if (e.response != null) {
       final statusCode = e.response?.statusCode;
-      final message = e.response?.data?['message'] ?? 'Error del servidor';
-
-      if (statusCode == 401) {
-        return ApiResponse.error(message, code: 401);
-      }
+      final rawData = e.response?.data;
+      final message = rawData is Map
+          ? (rawData['message']?.toString() ?? 'Error del servidor')
+          : 'Error del servidor ($statusCode)';
 
       return ApiResponse.error(message, code: statusCode);
     } else {
-      return ApiResponse.error('Error de conexión');
+      return ApiResponse.error('Error de conexión', isNetworkError: true);
     }
   }
 }
@@ -376,20 +438,28 @@ class ApiResponse<T> {
   final T? data;
   final String? error;
   final int? code;
+  final bool isNetworkError;
 
   const ApiResponse._({
     required this.success,
     this.data,
     this.error,
     this.code,
+    this.isNetworkError = false,
   });
 
   factory ApiResponse.success(T data) {
     return ApiResponse._(success: true, data: data);
   }
 
-  factory ApiResponse.error(String error, {int? code}) {
-    return ApiResponse._(success: false, error: error, code: code);
+  factory ApiResponse.error(String error,
+      {int? code, bool isNetworkError = false}) {
+    return ApiResponse._(
+      success: false,
+      error: error,
+      code: code,
+      isNetworkError: isNetworkError,
+    );
   }
 
   bool get hasError => !success;

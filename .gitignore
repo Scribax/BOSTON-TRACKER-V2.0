@@ -59,3 +59,5 @@ flutter_app/.idea/
 .svn/
 Thumbs.db
 .dual-graph/
+.local-postgres-data/
+.runtime-destinations.json

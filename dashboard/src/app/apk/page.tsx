@@ -21,12 +21,9 @@ export default function ApkPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [copied, setCopied] = useState(false);
-  const [downloadUrl, setDownloadUrl] = useState('http://186.64.123.103/api/apk/download/latest');
+  const [downloadUrl, setDownloadUrl] = useState('');
 
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      setDownloadUrl(`${window.location.origin}/api/apk/download/latest`);
-    }
     fetchVersions();
   }, []);
 
@@ -34,7 +31,10 @@ export default function ApkPage() {
     try {
       const res = await api.get('/apk/info');
       const data = res.data?.data;
-      if (data) {
+      if (data?.downloadUrl) {
+        setDownloadUrl(data.downloadUrl);
+      }
+      if (data?.available) {
         setVersions([{
           id: '1',
           version: data.version || '1.0.0',
@@ -43,6 +43,8 @@ export default function ApkPage() {
           uploadedAt: data.updatedAt || new Date().toISOString(),
           downloadUrl: data.downloadUrl || '',
         }]);
+      } else {
+        setVersions([]);
       }
     } catch (err) {
       console.error('Error fetching APK info:', err);
@@ -168,12 +170,18 @@ export default function ApkPage() {
                 QR de descarga
               </div>
               <div className="flex items-center justify-center bg-white rounded-lg border border-gray-200 p-3">
-                <QRCodeSVG
-                  value={downloadUrl}
-                  size={180}
-                  level="M"
-                  includeMargin
-                />
+                {downloadUrl ? (
+                  <QRCodeSVG
+                    value={downloadUrl}
+                    size={180}
+                    level="M"
+                    includeMargin
+                  />
+                ) : (
+                  <div className="flex h-[180px] w-[180px] items-center justify-center text-sm text-gray-400">
+                    No disponible
+                  </div>
+                )}
               </div>
               <p className="text-xs text-gray-500 mt-3 text-center">
                 Escanealo desde el celular para bajar el APK directo.

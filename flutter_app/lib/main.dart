@@ -1,42 +1,27 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'config/routes.dart';
 import 'config/theme.dart';
 import 'bloc/auth/auth_bloc.dart';
+import 'services/app_session.dart';
 import 'services/api_service.dart';
 import 'services/storage_service.dart';
 import 'services/destination_service.dart';
+import 'services/foreground_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  FlutterForegroundTask.initCommunicationPort();
+  DeliveryForegroundService.init();
 
-  // Location permissions — required before GPS stream can open
-  if (await Permission.locationWhenInUse.isDenied) {
-    await Permission.locationWhenInUse.request();
-  }
-  // Background location ("Always allow") — needed to keep GPS when screen is locked
-  if (await Permission.locationAlways.isDenied) {
-    await Permission.locationAlways.request();
-  }
+  final session = AppSession.instance;
+  await session.init();
 
-  // Android 13+ requires POST_NOTIFICATIONS permission at runtime
-  if (await Permission.notification.isDenied) {
-    await Permission.notification.request();
-  }
-  
-  // Initialize services
-  final storageService = StorageService();
-  await storageService.init();
-  
-  final apiService = ApiService(storageService);
-  final destinationService = DestinationService(storageService);
-  await destinationService.init();
-  
   runApp(BostonTrackerApp(
-    apiService: apiService,
-    storageService: storageService,
-    destinationService: destinationService,
+    apiService: session.apiService,
+    storageService: session.storageService,
+    destinationService: session.destinationService,
   ));
 }
 

@@ -20,7 +20,7 @@ err()  { echo -e "${RED}[✗] $1${NC}"; exit 1; }
 REPO_URL="https://github.com/Scribax/BOSTON-TRACKER-V2.0.git"
 APP_DIR="/var/www/boston-tracker"
 DOMAIN="bostonamerican.com"
-SERVER_IP="186.64.123.15"
+SERVER_IP="186.64.123.103"
 
 echo ""
 echo "=============================================="
@@ -139,8 +139,8 @@ npm ci
 
 log "Creando .env.local del dashboard..."
 cat > .env.local <<ENVEOF
-NEXT_PUBLIC_API_URL=http://$SERVER_IP:5000/api
-NEXT_PUBLIC_SOCKET_URL=http://$SERVER_IP:5000
+NEXT_PUBLIC_API_URL=http://$SERVER_IP/api
+NEXT_PUBLIC_SOCKET_URL=http://$SERVER_IP
 ENVEOF
 
 log "Compilando dashboard (Next.js)..."

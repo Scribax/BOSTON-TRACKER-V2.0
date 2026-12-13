@@ -9,6 +9,8 @@ class SocketService {
   final _eventController = StreamController<Map<String, dynamic>>.broadcast();
   String? _lastUserId;
   String? _lastToken;
+  bool _handlersRegistered = false;
+  bool _wasDisconnected = false;
   void Function(Map<String, dynamic>)? onDeliveryDestinationAck;
 
   Stream<Map<String, dynamic>> get events => _eventController.stream;
@@ -16,7 +18,20 @@ class SocketService {
   bool get isConnected => _socket?.connected ?? false;
 
   void emit(String event, [dynamic data]) {
+    _logger.d('Socket emit: $event connected=$isConnected data=$data');
     _socket?.emit(event, data);
+  }
+
+  void updateToken(String token) {
+    _lastToken = token;
+    _applyAuth();
+    _logger.i('Socket auth token updated');
+  }
+
+  void _applyAuth() {
+    final token = _lastToken;
+    if (token == null || token.isEmpty) return;
+    _socket?.io.options?['auth'] = {'token': token};
   }
 
   void _joinDeliveryRoom() {
@@ -32,10 +47,16 @@ class SocketService {
 
   void connect(String userId, String token) {
     _lastUserId = userId;
-    _lastToken = token;
-    if (_socket != null && _socket!.connected) {
-      _joinDeliveryRoom();
-      _logger.w('Socket already connected');
+    updateToken(token);
+    final existingSocket = _socket;
+    if (existingSocket != null) {
+      if (existingSocket.connected) {
+        _joinDeliveryRoom();
+        return;
+      }
+
+      _logger.i('Socket already exists; reconnecting');
+      existingSocket.connect();
       return;
     }
 
@@ -47,30 +68,48 @@ class SocketService {
           .setTransports(['websocket', 'polling'])
           .setAuth({'token': token})
           .enableReconnection()
-          .setReconnectionDelay(2000)
-          .setReconnectionDelayMax(30000)
+          .setReconnectionDelay(1000)
+          .setReconnectionDelayMax(5000)
           .setReconnectionAttempts(99999)
+          .disableAutoConnect()
           .build(),
     );
+
+    _registerHandlers();
+    _socket!.connect();
+  }
+
+  void _registerHandlers() {
+    if (_socket == null || _handlersRegistered) return;
+    _handlersRegistered = true;
 
     _socket!.onConnect((_) {
       _logger.i('Socket connected: ${_socket!.id}');
       _joinDeliveryRoom();
+      if (_wasDisconnected) {
+        _eventController.add({'type': 'networkRestored', 'data': {}});
+      }
+      _wasDisconnected = false;
     });
 
     _socket!.onDisconnect((reason) {
       _logger.w('Socket disconnected: $reason');
+      _wasDisconnected = true;
+      _applyAuth();
     });
 
     _socket!.onConnectError((error) {
       _logger.e('Socket connection error: $error');
+      _applyAuth();
+    });
+
+    _socket!.onReconnectAttempt((_) {
+      _applyAuth();
     });
 
     _socket!.onReconnect((attempt) {
       _logger.i('Socket reconnected after $attempt attempts');
-      if (_lastToken != null) {
-        _socket?.io.options?['auth'] = {'token': _lastToken};
-      }
+      _applyAuth();
       _joinDeliveryRoom();
       _eventController.add({'type': 'networkRestored', 'data': {}});
     });
@@ -114,8 +153,6 @@ class SocketService {
       _logger.w('Force logout received: $data');
       _eventController.add({'type': 'forceLogout', 'data': data});
     });
-
-    _socket!.connect();
   }
 
   void disconnect() {
@@ -123,6 +160,8 @@ class SocketService {
     _socket?.disconnect();
     _socket?.dispose();
     _socket = null;
+    _handlersRegistered = false;
+    _wasDisconnected = false;
   }
 
   void dispose() {

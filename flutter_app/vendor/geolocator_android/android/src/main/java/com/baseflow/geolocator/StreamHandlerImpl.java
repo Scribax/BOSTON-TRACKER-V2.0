@@ -44,11 +44,6 @@ class StreamHandlerImpl implements EventChannel.StreamHandler {
   }
 
   public void setActivity(@Nullable Activity activity) {
-
-    if (activity == null && locationClient != null && channel != null) {
-      stopListening();
-    }
-
     this.activity = activity;
   }
 

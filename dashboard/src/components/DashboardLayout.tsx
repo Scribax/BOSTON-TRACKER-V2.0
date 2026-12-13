@@ -4,6 +4,8 @@ import { useState, useEffect } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import Cookies from 'js-cookie';
+import { clearSession } from '@/lib/api';
+import { disconnectSocket } from '@/lib/socket';
 import {
   MapPin,
   History,
@@ -41,8 +43,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, [router]);
 
   const handleLogout = () => {
-    Cookies.remove('token');
-    Cookies.remove('user');
+    clearSession();
+    disconnectSocket();
     router.push('/login');
   };
 

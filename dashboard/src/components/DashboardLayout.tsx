@@ -5,7 +5,7 @@ import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import Cookies from 'js-cookie';
 import { clearSession } from '@/lib/api';
-import { disconnectSocket } from '@/lib/socket';
+import { disconnectSocket, getSocket } from '@/lib/socket';
 import {
   MapPin,
   History,
@@ -29,6 +29,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [user, setUser] = useState<any>(null);
+  const [socketConnected, setSocketConnected] = useState(false);
 
   useEffect(() => {
     const token = Cookies.get('token');
@@ -38,8 +39,30 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     }
     const userData = Cookies.get('user');
     if (userData) {
-      setUser(JSON.parse(userData));
+      try {
+        setUser(JSON.parse(userData));
+      } catch {
+        clearSession();
+        router.push('/login');
+        return;
+      }
     }
+
+    const socket = getSocket();
+    setSocketConnected(socket.connected);
+    const onConnect = () => setSocketConnected(true);
+    const onDisconnect = () => setSocketConnected(false);
+    const onConnectError = () => setSocketConnected(false);
+
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onConnectError);
+
+    return () => {
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onConnectError);
+    };
   }, [router]);
 
   const handleLogout = () => {
@@ -142,8 +165,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             {navItems.find((n) => n.href === pathname)?.label || 'Dashboard'}
           </h2>
           <div className="ml-auto flex items-center gap-2">
-            <span className="w-2 h-2 bg-green-500 rounded-full animate-pulse" />
-            <span className="text-sm text-gray-500">Conectado</span>
+            <span
+              className={`w-2 h-2 rounded-full ${
+                socketConnected ? 'bg-green-500 animate-pulse' : 'bg-red-500'
+              }`}
+            />
+            <span className="text-sm text-gray-500">
+              {socketConnected ? 'Conectado' : 'Desconectado'}
+            </span>
           </div>
         </header>
 

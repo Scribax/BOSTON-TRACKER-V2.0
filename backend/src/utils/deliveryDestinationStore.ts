@@ -43,7 +43,9 @@ function saveToDisk(): void {
       last: Object.fromEntries(lastDestinationByDelivery.entries()),
       history: Object.fromEntries(destinationHistoryByDelivery.entries()),
     };
-    fs.writeFileSync(STORE_FILE, JSON.stringify(payload), 'utf8');
+    const tmpFile = `${STORE_FILE}.tmp-${process.pid}`;
+    fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
+    fs.renameSync(tmpFile, STORE_FILE);
   } catch (err) {
     console.warn('Could not persist destination store:', err);
   }
@@ -97,5 +99,11 @@ export const acknowledgeDeliveryDestination = (deliveryId: string, assignedAt: s
       : item
   );
   destinationHistoryByDelivery.set(deliveryId, updated);
+  saveToDisk();
+};
+
+export const clearDeliveryDestinations = (deliveryId: string): void => {
+  lastDestinationByDelivery.delete(deliveryId);
+  destinationHistoryByDelivery.delete(deliveryId);
   saveToDisk();
 };

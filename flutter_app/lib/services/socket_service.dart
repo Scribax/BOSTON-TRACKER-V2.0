@@ -12,6 +12,7 @@ class SocketService {
   bool _handlersRegistered = false;
   bool _wasDisconnected = false;
   void Function(Map<String, dynamic>)? onDeliveryDestinationAck;
+  void Function()? onConnected;
 
   Stream<Map<String, dynamic>> get events => _eventController.stream;
 
@@ -23,15 +24,31 @@ class SocketService {
   }
 
   void updateToken(String token) {
+    final tokenChanged = _lastToken != null && _lastToken != token;
     _lastToken = token;
     _applyAuth();
     _logger.i('Socket auth token updated');
+
+    if (tokenChanged && _socket != null) {
+      final userId = _lastUserId;
+      _disposeSocket();
+      if (userId != null && userId.isNotEmpty) {
+        connect(userId, token);
+      }
+    }
   }
 
   void _applyAuth() {
     final token = _lastToken;
     if (token == null || token.isEmpty) return;
+    _socket?.auth = {'token': token};
     _socket?.io.options?['auth'] = {'token': token};
+  }
+
+  void _disposeSocket() {
+    _socket?.dispose();
+    _socket = null;
+    _handlersRegistered = false;
   }
 
   void _joinDeliveryRoom() {
@@ -47,9 +64,16 @@ class SocketService {
 
   void connect(String userId, String token) {
     _lastUserId = userId;
-    updateToken(token);
+    final tokenChanged = _lastToken != null && _lastToken != token;
+    _lastToken = token;
+
+    if (tokenChanged && _socket != null) {
+      _disposeSocket();
+    }
+
     final existingSocket = _socket;
     if (existingSocket != null) {
+      _applyAuth();
       if (existingSocket.connected) {
         _joinDeliveryRoom();
         return;
@@ -86,6 +110,7 @@ class SocketService {
     _socket!.onConnect((_) {
       _logger.i('Socket connected: ${_socket!.id}');
       _joinDeliveryRoom();
+      onConnected?.call();
       if (_wasDisconnected) {
         _eventController.add({'type': 'networkRestored', 'data': {}});
       }
@@ -109,9 +134,6 @@ class SocketService {
 
     _socket!.onReconnect((attempt) {
       _logger.i('Socket reconnected after $attempt attempts');
-      _applyAuth();
-      _joinDeliveryRoom();
-      _eventController.add({'type': 'networkRestored', 'data': {}});
     });
 
     // Trip events
@@ -158,9 +180,7 @@ class SocketService {
   void disconnect() {
     _logger.i('Disconnecting socket...');
     _socket?.disconnect();
-    _socket?.dispose();
-    _socket = null;
-    _handlersRegistered = false;
+    _disposeSocket();
     _wasDisconnected = false;
   }
 

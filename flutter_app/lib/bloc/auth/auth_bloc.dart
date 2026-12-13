@@ -1,5 +1,6 @@
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:equatable/equatable.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import '../../models/user.dart';
 import '../../services/api_service.dart';
 import '../../services/foreground_service.dart';
@@ -75,9 +76,27 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     emit(AuthLoading());
 
     try {
-      final token = await _storageService.getToken();
-      final refreshToken = await _storageService.getRefreshToken();
+      var token = await _storageService.getToken();
+      var refreshToken = await _storageService.getRefreshToken();
       final cachedUser = await _storageService.getUser();
+
+      // Reconcile tokens refreshed by background isolate while main UI was dead
+      try {
+        final fgToken = await FlutterForegroundTask.getData<String>(
+            key: DeliveryForegroundService.keyToken);
+        final fgRefresh = await FlutterForegroundTask.getData<String>(
+            key: DeliveryForegroundService.keyRefreshToken);
+        if (fgToken != null && fgToken.isNotEmpty && fgToken != token) {
+          token = fgToken;
+          await _storageService.saveToken(fgToken);
+        }
+        if (fgRefresh != null &&
+            fgRefresh.isNotEmpty &&
+            fgRefresh != refreshToken) {
+          refreshToken = fgRefresh;
+          await _storageService.saveRefreshToken(fgRefresh);
+        }
+      } catch (_) {}
 
       if (token != null && token.isNotEmpty) {
         final response = await _apiService.getMe();
@@ -101,23 +120,27 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
           return;
         }
 
-        // Preserve offline session instead of wiping login during temporary signal loss
-        if (response.isNetworkError && cachedUser != null) {
+        // Preserve offline session instead of wiping login/GPS queue during temporary signal loss
+        if ((response.isNetworkError || _apiService.lastRefreshWasNetworkError) &&
+            cachedUser != null) {
+          final currentToken = await _storageService.getToken() ?? token;
+          final currentRefresh =
+              await _storageService.getRefreshToken() ?? refreshToken;
           final hydrated = cachedUser.copyWith(
-            token: token,
-            refreshToken: refreshToken,
+            token: currentToken,
+            refreshToken: currentRefresh,
           );
           await DeliveryForegroundService.syncState(
             userId: hydrated.id,
-            token: token,
-            refreshToken: refreshToken,
+            token: currentToken,
+            refreshToken: currentRefresh,
             deliveryName: hydrated.name,
           );
           emit(AuthAuthenticated(hydrated));
           return;
         }
 
-        if (await _apiService.refreshSession()) {
+        if (response.code != 401 && await _apiService.refreshSession()) {
           final refreshed = await _apiService.getMe();
           if (refreshed.success && refreshed.data != null) {
             final storedToken = await _storageService.getToken();
@@ -132,6 +155,15 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
           }
         }
 
+        if (_apiService.lastRefreshWasNetworkError && cachedUser != null) {
+          final hydrated = cachedUser.copyWith(
+            token: token,
+            refreshToken: refreshToken,
+          );
+          emit(AuthAuthenticated(hydrated));
+          return;
+        }
+
         await DeliveryForegroundService.clearState();
         await _storageService.clearAll();
         emit(const AuthUnauthenticated());
@@ -141,8 +173,17 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     } catch (_) {
       final cachedUser = await _storageService.getUser();
       final token = await _storageService.getToken();
+      final refreshToken = await _storageService.getRefreshToken();
       if (cachedUser != null && token != null && token.isNotEmpty) {
-        emit(AuthAuthenticated(cachedUser.copyWith(token: token)));
+        await DeliveryForegroundService.syncState(
+          userId: cachedUser.id,
+          token: token,
+          refreshToken: refreshToken,
+          deliveryName: cachedUser.name,
+        );
+        emit(AuthAuthenticated(
+          cachedUser.copyWith(token: token, refreshToken: refreshToken),
+        ));
       } else {
         emit(const AuthUnauthenticated());
       }

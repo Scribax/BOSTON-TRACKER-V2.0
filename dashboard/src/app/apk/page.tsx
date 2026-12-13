@@ -31,10 +31,8 @@ export default function ApkPage() {
     try {
       const res = await api.get('/apk/info');
       const data = res.data?.data;
-      if (data?.downloadUrl) {
-        setDownloadUrl(data.downloadUrl);
-      }
       if (data?.available) {
+        setDownloadUrl(data.downloadUrl || '');
         setVersions([{
           id: '1',
           version: data.version || '1.0.0',
@@ -44,6 +42,7 @@ export default function ApkPage() {
           downloadUrl: data.downloadUrl || '',
         }]);
       } else {
+        setDownloadUrl('');
         setVersions([]);
       }
     } catch (err) {
@@ -54,7 +53,8 @@ export default function ApkPage() {
   };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
     if (!file) return;
 
     setUploading(true);
@@ -65,8 +65,8 @@ export default function ApkPage() {
     try {
       await api.post('/apk/upload', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
-        onUploadProgress: (e) => {
-          const pct = e.total ? Math.round((e.loaded * 100) / e.total) : 0;
+        onUploadProgress: (ev) => {
+          const pct = ev.total ? Math.round((ev.loaded * 100) / ev.total) : 0;
           setUploadProgress(pct);
         },
       });
@@ -75,16 +75,15 @@ export default function ApkPage() {
     } catch (err: any) {
       alert(err.response?.data?.message || 'Error subiendo APK');
     } finally {
+      input.value = '';
       setUploading(false);
       setUploadProgress(0);
     }
   };
 
   const copyLink = () => {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(downloadUrl).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); });
-    } else {
-      // HTTP fallback
+    if (!downloadUrl) return;
+    const fallbackCopy = () => {
       const el = document.createElement('textarea');
       el.value = downloadUrl;
       document.body.appendChild(el);
@@ -93,6 +92,18 @@ export default function ApkPage() {
       document.body.removeChild(el);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
+    };
+
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(downloadUrl)
+        .then(() => {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2000);
+        })
+        .catch(fallbackCopy);
+    } else {
+      fallbackCopy();
     }
   };
 
@@ -151,11 +162,13 @@ export default function ApkPage() {
                   type="text"
                   readOnly
                   value={downloadUrl}
+                  placeholder="No hay APK disponible"
                   className="flex-1 px-3 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm text-gray-600"
                 />
                 <button
                   onClick={copyLink}
-                  className={`px-4 py-2 text-sm font-medium rounded-lg transition-colors ${
+                  disabled={!downloadUrl}
+                  className={`px-4 py-2 text-sm font-medium rounded-lg transition-colors disabled:opacity-50 ${
                     copied ? 'bg-green-100 text-green-700' : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
                   }`}
                 >

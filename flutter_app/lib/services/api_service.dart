@@ -20,6 +20,7 @@ class ApiService {
 
   Stream<void> get onUnauthorized => _unauthorizedController.stream;
   Stream<String> get onTokenRefreshed => _tokenRefreshController.stream;
+  bool get lastRefreshWasNetworkError => _lastRefreshWasNetworkError;
 
   static String get baseUrl => ApiConfig.baseUrl;
 
@@ -337,6 +338,7 @@ class ApiService {
 
     final completer = Completer<bool>();
     _refreshCompleter = completer;
+    _lastRefreshWasNetworkError = false;
     _lastRefreshWasNetworkError = false;
 
     try {

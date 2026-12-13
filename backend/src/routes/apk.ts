@@ -19,7 +19,8 @@ if (!fs.existsSync(APK_DIR)) fs.mkdirSync(APK_DIR, { recursive: true });
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req: any, _file: any, cb: any) => cb(null, APK_DIR),
-    filename: (_req: any, _file: any, cb: any) => cb(null, 'boston-tracker-latest.apk'),
+    filename: (_req: any, _file: any, cb: any) =>
+      cb(null, `boston-tracker-latest.apk.tmp-${Date.now()}`),
   }),
   limits: { fileSize: 200 * 1024 * 1024 },
 });
@@ -61,17 +62,35 @@ router.post('/upload', authenticate, authorize('admin'), upload.single('apk'), a
   req: any,
   res: Response
 ): Promise<void> => {
+  const tempPath = req.file?.path as string | undefined;
   try {
-    if (!req.file) {
+    if (!req.file || !tempPath) {
       res.status(400).json({ success: false, message: 'No se recibió ningún archivo APK' });
       return;
     }
+
+    const fd = fs.openSync(tempPath, 'r');
+    const header = Buffer.alloc(2);
+    fs.readSync(fd, header, 0, 2, 0);
+    fs.closeSync(fd);
+    if (header[0] !== 0x50 || header[1] !== 0x4b) {
+      fs.unlinkSync(tempPath);
+      res.status(400).json({ success: false, message: 'El archivo no es un APK válido' });
+      return;
+    }
+
+    fs.renameSync(tempPath, APK_PATH);
     res.json({
       success: true,
       message: 'APK subida correctamente',
-      data: { size: req.file.size, fileName: req.file.filename },
+      data: { size: req.file.size, fileName: 'boston-tracker-latest.apk' },
     });
   } catch (error) {
+    if (tempPath && fs.existsSync(tempPath)) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {}
+    }
     console.error('Upload APK error:', error);
     res.status(500).json({ success: false, message: 'Error subiendo APK' });
   }
@@ -87,7 +106,11 @@ router.get('/download/latest', async (_req: Request, res: Response): Promise<voi
       res.status(404).json({ success: false, message: 'APK no disponible aún' });
       return;
     }
-    res.download(APK_PATH, 'boston-tracker-latest.apk');
+    res.download(APK_PATH, 'boston-tracker-latest.apk', (err) => {
+      if (err && !res.headersSent) {
+        res.status(500).json({ success: false, message: 'Error descargando APK' });
+      }
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Error descargando APK' });
   }
@@ -136,6 +159,5 @@ router.post('/send-whatsapp', authenticate, authorize('admin'), async (
     });
   }
 });
-
 
 export default router;

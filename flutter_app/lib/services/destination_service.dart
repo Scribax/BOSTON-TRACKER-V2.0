@@ -18,14 +18,28 @@ class DestinationService {
   final _controller = StreamController<DeliveryDestination>.broadcast();
   final Queue<String> _processedDestinationOrder = Queue<String>();
   final Set<String> _processedDestinationKeys = <String>{};
-  void Function(Map<String, dynamic>)? _emitAck;
+  final List<Map<String, dynamic>> _pendingAcks = <Map<String, dynamic>>[];
+  bool Function(Map<String, dynamic>)? _emitAck;
 
   Stream<DeliveryDestination> get destinations => _controller.stream;
 
   DestinationService(this._storage);
 
-  void bindAckEmitter(void Function(Map<String, dynamic>) emitAck) {
+  void bindAckEmitter(bool Function(Map<String, dynamic>) emitAck) {
     _emitAck = emitAck;
+  }
+
+  void flushPendingAcks() {
+    if (_emitAck == null || _pendingAcks.isEmpty) return;
+    final remaining = <Map<String, dynamic>>[];
+    for (final ack in _pendingAcks) {
+      if (!_emitAck!(ack)) {
+        remaining.add(ack);
+      }
+    }
+    _pendingAcks
+      ..clear()
+      ..addAll(remaining);
   }
 
   Future<void> init() async {
@@ -55,8 +69,9 @@ class DestinationService {
   Future<void> handleIncomingPayload(Map<String, dynamic> payload) async {
     _logger.i('Incoming destination payload: $payload');
     final destination = DeliveryDestination.fromJson(payload);
-    final destinationKey =
-        '${destination.deliveryId}:${destination.assignedAt.toIso8601String()}';
+    final rawAssignedAt =
+        destination.rawAssignedAt ?? destination.assignedAt.toIso8601String();
+    final destinationKey = '${destination.deliveryId}:$rawAssignedAt';
     if (_processedDestinationKeys.contains(destinationKey)) {
       _logger.w('Duplicate destination ignored: $destinationKey');
       return;
@@ -73,12 +88,16 @@ class DestinationService {
     await DeliveryForegroundService.syncState(lastDestinationKey: destinationKey);
     _controller.add(destination);
     await _showNotification(destination);
-    _emitAck?.call({
+    final ackPayload = {
       'deliveryId': destination.deliveryId,
       'deliveryName': destination.deliveryName,
-      'assignedAt': destination.assignedAt.toIso8601String(),
+      'assignedAt': rawAssignedAt,
       'receivedAt': DateTime.now().toIso8601String(),
-    });
+    };
+    final sent = _emitAck?.call(ackPayload) ?? false;
+    if (!sent) {
+      _pendingAcks.add(ackPayload);
+    }
     _logger.i(
         'Destination stored and notification shown for ${destination.deliveryId}');
   }

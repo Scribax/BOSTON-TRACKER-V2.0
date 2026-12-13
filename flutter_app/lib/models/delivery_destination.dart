@@ -6,6 +6,7 @@ class DeliveryDestination {
   final String? label;
   final String? assignedBy;
   final DateTime assignedAt;
+  final String? rawAssignedAt;
 
   const DeliveryDestination({
     required this.deliveryId,
@@ -13,11 +14,13 @@ class DeliveryDestination {
     required this.latitude,
     required this.longitude,
     required this.assignedAt,
+    this.rawAssignedAt,
     this.label,
     this.assignedBy,
   });
 
   factory DeliveryDestination.fromJson(Map<String, dynamic> json) {
+    final raw = json['assignedAt']?.toString();
     return DeliveryDestination(
       deliveryId: json['deliveryId'] ?? '',
       deliveryName: json['deliveryName'] ?? '',
@@ -25,9 +28,8 @@ class DeliveryDestination {
       longitude: (json['longitude'] as num?)?.toDouble() ?? 0,
       label: json['label'],
       assignedBy: json['assignedBy'],
-      assignedAt: json['assignedAt'] != null
-          ? DateTime.parse(json['assignedAt'])
-          : DateTime.now(),
+      rawAssignedAt: raw,
+      assignedAt: raw != null ? DateTime.parse(raw) : DateTime.now(),
     );
   }
 
@@ -39,7 +41,7 @@ class DeliveryDestination {
       'longitude': longitude,
       'label': label,
       'assignedBy': assignedBy,
-      'assignedAt': assignedAt.toIso8601String(),
+      'assignedAt': rawAssignedAt ?? assignedAt.toIso8601String(),
     };
   }
 }

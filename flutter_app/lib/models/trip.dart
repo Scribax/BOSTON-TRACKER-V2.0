@@ -80,16 +80,16 @@ class Trip extends Equatable {
   bool get isPaused => status == 'paused';
 
   String get formattedDuration {
-    final hours = duration ~/ 3600;
-    final minutes = (duration % 3600) ~/ 60;
-    final seconds = duration % 60;
-    
+    // Backend stores duration in minutes
+    final hours = duration ~/ 60;
+    final minutes = duration % 60;
+
     if (hours > 0) {
       return '${hours}h ${minutes}m';
     } else if (minutes > 0) {
-      return '${minutes}m ${seconds}s';
+      return '${minutes}m';
     } else {
-      return '${seconds}s';
+      return '< 1m';
     }
   }
 

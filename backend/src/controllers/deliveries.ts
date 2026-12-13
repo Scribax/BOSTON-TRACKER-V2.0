@@ -3,10 +3,11 @@
 // ==========================================
 
 import { Response } from 'express';
-import { Op } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import { Server as SocketIOServer } from 'socket.io';
 
-import { User, Trip, Location } from '@models/index';
+import { User, Trip, Location, sequelize } from '@models/index';
+import { isValidUuid } from '@utils/validation';
 import type {
   ApiResponse,
   AuthenticatedRequest,
@@ -68,72 +69,92 @@ export const getActiveDeliveries = async (
       order: [['startTime', 'DESC']],
     });
 
-    const deliveries = await Promise.all(
-      activeTrips.map(async (trip) => {
-        const deliveryId = (trip as any).deliveryId as string;
-        const locationCount = await Location.count({
-          where: { tripId: (trip as any).id },
-        });
+    const tripIds = activeTrips.map((t) => (t as any).id as string);
+    const countByTripId = new Map<string, number>();
+    const lastLocByTripId = new Map<string, any>();
 
-        const lastLoc = await Location.findOne({
-          where: { tripId: (trip as any).id },
-          order: [['timestamp', 'DESC']],
-        });
+    if (tripIds.length > 0) {
+      const counts = await sequelize.query<{ tripId: string; count: number }>(
+        `SELECT "tripId", COUNT(*)::int AS "count" FROM "locations" WHERE "tripId" IN (:tripIds) GROUP BY "tripId"`,
+        { replacements: { tripIds }, type: QueryTypes.SELECT }
+      );
+      for (const row of counts) {
+        countByTripId.set(row.tripId, Number(row.count) || 0);
+      }
 
-        const lastSeenAt =
-          getDeliveryLastSeen(deliveryId) ??
-          (lastLoc ? new Date((lastLoc as any).timestamp) : new Date((trip as any).startTime));
-        const isOnline = Date.now() - lastSeenAt.getTime() <= 3 * 60 * 1000;
+      const latestLocs = await sequelize.query<any>(
+        `SELECT DISTINCT ON ("tripId") "tripId", "latitude", "longitude", "accuracy", "speed", "heading", "batteryLevel", "timestamp"
+         FROM "locations"
+         WHERE "tripId" IN (:tripIds)
+         ORDER BY "tripId", "timestamp" DESC`,
+        { replacements: { tripIds }, type: QueryTypes.SELECT }
+      );
+      for (const loc of latestLocs) {
+        lastLocByTripId.set(loc.tripId, loc);
+      }
+    }
 
-        const rtMetrics = trip.getRealTimeMetrics ? trip.getRealTimeMetrics() : null;
-        const normalizedMetrics = rtMetrics
+    const deliveries = activeTrips.map((trip) => {
+      const tripId = (trip as any).id as string;
+      const deliveryId = (trip as any).deliveryId as string;
+      const locationCount = countByTripId.get(tripId) ?? 0;
+      const lastLoc = lastLocByTripId.get(tripId) ?? null;
+
+      const lastSeenAt =
+        getDeliveryLastSeen(deliveryId) ??
+        (lastLoc ? new Date(lastLoc.timestamp) : new Date((trip as any).startTime));
+      const isOnline = Date.now() - lastSeenAt.getTime() <= 3 * 60 * 1000;
+
+      const rtMetrics = trip.getRealTimeMetrics ? trip.getRealTimeMetrics() : null;
+      const normalizedMetrics = rtMetrics
+        ? {
+            ...rtMetrics,
+            totalDistance: (rtMetrics as any).totalDistance ?? (trip as any).mileage ?? 0,
+          }
+        : {
+            currentSpeed: 0,
+            averageSpeed: trip.getAverageSpeed(),
+            maxSpeed: 0,
+            totalDistance: (trip as any).mileage ?? 0,
+            totalTime: trip.getDuration() * 60,
+            validLocations: locationCount,
+          };
+
+      return {
+        id: tripId,
+        deliveryId,
+        deliveryName: (trip as any).delivery?.name,
+        employeeId: (trip as any).delivery?.employeeId,
+        delivery: (trip as any).delivery
           ? {
-              ...rtMetrics,
-              totalDistance: (rtMetrics as any).totalDistance ?? (trip as any).mileage ?? 0,
+              name: (trip as any).delivery.name,
+              employeeId: (trip as any).delivery.employeeId,
             }
-          : {
-              currentSpeed: 0,
-              averageSpeed: trip.getAverageSpeed(),
-              maxSpeed: 0,
-              totalDistance: (trip as any).mileage ?? 0,
-              totalTime: trip.getDuration() * 60,
-              validLocations: locationCount,
-            };
-
-        return {
-          id: (trip as any).id,
-          deliveryId,
-          deliveryName: (trip as any).delivery?.name,
-          employeeId: (trip as any).delivery?.employeeId,
-          delivery: (trip as any).delivery
-            ? {
-                name: (trip as any).delivery.name,
-                employeeId: (trip as any).delivery.employeeId,
-              }
-            : null,
-          startTime: (trip as any).startTime,
-          mileage: (trip as any).mileage,
-          duration: trip.getDuration(),
-          averageSpeed: trip.getAverageSpeed(),
-          status: (trip as any).status,
-          totalLocations: locationCount,
-          lastSeenAt,
-          isOnline,
-          lastLocation: lastLoc
-            ? {
-                latitude: (lastLoc as any).latitude,
-                longitude: (lastLoc as any).longitude,
-                accuracy: (lastLoc as any).accuracy,
-                batteryLevel: (lastLoc as any).batteryLevel ?? null,
-                timestamp: (lastLoc as any).timestamp,
-              }
-            : null,
-          metrics: normalizedMetrics,
-          lastDestination: getLastDeliveryDestination(deliveryId),
-          destinationHistory: getDeliveryDestinationHistory(deliveryId).slice().reverse(),
-        };
-      })
-    );
+          : null,
+        startTime: (trip as any).startTime,
+        mileage: (trip as any).mileage,
+        duration: trip.getDuration(),
+        averageSpeed: trip.getAverageSpeed(),
+        status: (trip as any).status,
+        totalLocations: locationCount,
+        lastSeenAt,
+        isOnline,
+        lastLocation: lastLoc
+          ? {
+              latitude: lastLoc.latitude,
+              longitude: lastLoc.longitude,
+              accuracy: lastLoc.accuracy,
+              speed: lastLoc.speed ?? 0,
+              heading: lastLoc.heading ?? 0,
+              batteryLevel: lastLoc.batteryLevel ?? null,
+              timestamp: lastLoc.timestamp,
+            }
+          : null,
+        metrics: normalizedMetrics,
+        lastDestination: getLastDeliveryDestination(deliveryId),
+        destinationHistory: getDeliveryDestinationHistory(deliveryId).slice().reverse(),
+      };
+    });
 
     res.json({
       success: true,
@@ -162,6 +183,10 @@ export const startDeliveryTrip = async (
 ): Promise<void> => {
   try {
     const { id: deliveryId } = req.params;
+    if (!isValidUuid(deliveryId)) {
+      res.status(400).json({ success: false, message: 'ID de delivery inválido', error: 'Invalid UUID' });
+      return;
+    }
     const { latitude, longitude, accuracy } = req.body as CreateTripRequest;
 
     const delivery = await User.findByPk(deliveryId);
@@ -237,7 +262,15 @@ export const startDeliveryTrip = async (
       message: 'Viaje iniciado exitosamente',
       data: toTripDTO(trip),
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.name === 'SequelizeUniqueConstraintError') {
+      res.status(400).json({
+        success: false,
+        message: 'Ya hay un viaje activo para este delivery',
+        error: 'Active trip exists',
+      });
+      return;
+    }
     console.error('Start delivery trip error:', error);
     res.status(500).json({
       success: false,
@@ -257,9 +290,39 @@ export const stopDeliveryTrip = async (
 ): Promise<void> => {
   try {
     const { id: deliveryId } = req.params;
+    if (!isValidUuid(deliveryId)) {
+      res.status(400).json({ success: false, message: 'ID de delivery inválido', error: 'Invalid UUID' });
+      return;
+    }
 
-    const activeTrip = await Trip.findOne({
-      where: { deliveryId, status: 'active' },
+    const activeTrip = await sequelize.transaction(async (transaction) => {
+      const trip = await Trip.findOne({
+        where: { deliveryId, status: 'active' },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (!trip) return null;
+
+      const locations = await Location.findAll({
+        where: { tripId: (trip as any).id },
+        order: [['timestamp', 'ASC']],
+        transaction,
+      });
+
+      const filteredLocations = filterGPSNoise(locations as unknown as Location[]);
+      const finalMileage = calculateTotalDistance(filteredLocations);
+      const finalDuration = trip.getDuration();
+      const finalAvgSpeed = calculateAverageSpeed(filteredLocations, finalDuration);
+
+      (trip as any).endTime = new Date();
+      (trip as any).status = 'completed';
+      (trip as any).mileage = finalMileage;
+      (trip as any).duration = finalDuration;
+      (trip as any).averageSpeed = finalAvgSpeed;
+
+      await trip.save({ transaction });
+      return trip;
     });
 
     if (!activeTrip) {
@@ -271,28 +334,14 @@ export const stopDeliveryTrip = async (
       return;
     }
 
-    const locations = await Location.findAll({
-      where: { tripId: (activeTrip as any).id },
-      order: [['timestamp', 'ASC']],
-    });
-
-    const filteredLocations = filterGPSNoise(locations as unknown as Location[]);
-    const finalMileage = calculateTotalDistance(filteredLocations);
-    const finalDuration = activeTrip.getDuration();
-    const finalAvgSpeed = calculateAverageSpeed(filteredLocations, finalDuration);
-
-    (activeTrip as any).endTime = new Date();
-    (activeTrip as any).status = 'completed';
-    (activeTrip as any).mileage = finalMileage;
-    (activeTrip as any).duration = finalDuration;
-    (activeTrip as any).averageSpeed = finalAvgSpeed;
-
-    await activeTrip.save();
+    const deliveryUser = await User.findByPk(deliveryId, { attributes: ['name'] });
+    const deliveryName = deliveryUser?.name || '';
 
     const io = getIO(req);
     io.to('admins').emit('tripCompleted', {
       tripId: (activeTrip as any).id,
       deliveryId: (activeTrip as any).deliveryId,
+      deliveryName,
       endTime: (activeTrip as any).endTime,
       totalMileage: (activeTrip as any).mileage,
       duration: (activeTrip as any).duration,
@@ -302,6 +351,10 @@ export const stopDeliveryTrip = async (
       tripId: (activeTrip as any).id,
       deliveryId: (activeTrip as any).deliveryId,
       endTime: (activeTrip as any).endTime,
+      totalMileage: (activeTrip as any).mileage,
+      duration: (activeTrip as any).duration,
+      stoppedBy: 'admin',
+      message: 'Viaje detenido por administrador',
     });
 
     const deliveryRoom = `delivery-${deliveryId}`;
@@ -342,6 +395,10 @@ export const updateLocation = async (
 ): Promise<void> => {
   try {
     const { id: deliveryId } = req.params;
+    if (!isValidUuid(deliveryId)) {
+      res.status(400).json({ success: false, message: 'ID de delivery inválido', error: 'Invalid UUID' });
+      return;
+    }
     const { latitude, longitude, accuracy, speed, heading, timestamp, batteryLevel } =
       req.body as UpdateLocationRequest & { batteryLevel?: number };
 
@@ -360,11 +417,78 @@ export const updateLocation = async (
       return;
     }
 
-    const activeTrip = await Trip.findOne({
-      where: { deliveryId, status: 'active' },
+    const now = new Date();
+    const parsedTimestamp = timestamp ? new Date(timestamp) : now;
+    const rawRecordedAt = Number.isNaN(parsedTimestamp.getTime()) ? now : parsedTimestamp;
+    const recordedAt = rawRecordedAt.getTime() > now.getTime() + 60_000 ? now : rawRecordedAt;
+
+    const result = await sequelize.transaction(async (transaction) => {
+      const activeTrip = await Trip.findOne({
+        where: { deliveryId, status: 'active' },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (!activeTrip) return null;
+
+      // Look up chronological neighbors before inserting so out-of-order offline points stay accurate
+      const previousLocation = await Location.findOne({
+        where: {
+          tripId: (activeTrip as any).id,
+          timestamp: { [Op.lt]: recordedAt },
+        },
+        order: [['timestamp', 'DESC']],
+        transaction,
+      });
+      const newerLocation = await Location.findOne({
+        where: {
+          tripId: (activeTrip as any).id,
+          timestamp: { [Op.gt]: recordedAt },
+        },
+        transaction,
+      });
+
+      await Location.create(
+        {
+          tripId: (activeTrip as any).id,
+          latitude,
+          longitude,
+          accuracy,
+          speed,
+          heading,
+          batteryLevel,
+          timestamp: recordedAt,
+        },
+        { transaction }
+      );
+
+      if (previousLocation && !newerLocation) {
+        const segmentDistance = calculateHaversineDistance(
+          { lat: (previousLocation as any).latitude, lng: (previousLocation as any).longitude },
+          { lat: latitude, lng: longitude },
+          'km'
+        );
+        if (segmentDistance < 0.5 && segmentDistance > 0.001) {
+          (activeTrip as any).mileage = ((activeTrip as any).mileage || 0) + segmentDistance;
+        }
+      }
+
+      (activeTrip as any).duration = activeTrip.getDuration();
+      await activeTrip.save({ transaction });
+
+      const totalLocations = await Location.count({
+        where: { tripId: (activeTrip as any).id },
+        transaction,
+      });
+
+      return {
+        mileage: (activeTrip as any).mileage,
+        duration: (activeTrip as any).duration,
+        totalLocations,
+      };
     });
 
-    if (!activeTrip) {
+    if (!result) {
       res.status(404).json({
         success: false,
         message: 'No hay viaje activo',
@@ -372,53 +496,6 @@ export const updateLocation = async (
       });
       return;
     }
-
-    const parsedTimestamp = timestamp ? new Date(timestamp) : new Date();
-    const recordedAt = Number.isNaN(parsedTimestamp.getTime()) ? new Date() : parsedTimestamp;
-
-    // Look up chronological neighbors before inserting so out-of-order offline points stay accurate
-    const previousLocation = await Location.findOne({
-      where: {
-        tripId: (activeTrip as any).id,
-        timestamp: { [Op.lt]: recordedAt },
-      },
-      order: [['timestamp', 'DESC']],
-    });
-    const newerLocation = await Location.findOne({
-      where: {
-        tripId: (activeTrip as any).id,
-        timestamp: { [Op.gt]: recordedAt },
-      },
-    });
-
-    await Location.create({
-      tripId: (activeTrip as any).id,
-      latitude,
-      longitude,
-      accuracy,
-      speed,
-      heading,
-      batteryLevel,
-      timestamp: recordedAt,
-    });
-
-    if (previousLocation && !newerLocation) {
-      const segmentDistance = calculateHaversineDistance(
-        { lat: (previousLocation as any).latitude, lng: (previousLocation as any).longitude },
-        { lat: latitude, lng: longitude },
-        'km'
-      );
-      if (segmentDistance < 0.5 && segmentDistance > 0.001) {
-        (activeTrip as any).mileage = ((activeTrip as any).mileage || 0) + segmentDistance;
-      }
-    }
-
-    (activeTrip as any).duration = activeTrip.getDuration();
-    await activeTrip.save();
-
-    const totalLocations = await Location.count({
-      where: { tripId: (activeTrip as any).id },
-    });
 
     const seenNow = new Date();
     markDeliverySeen(deliveryId, seenNow);
@@ -434,15 +511,15 @@ export const updateLocation = async (
       batteryLevel: batteryLevel ?? null,
       timestamp: recordedAt.toISOString(),
       lastSeenAt: seenNow.toISOString(),
-      totalLocations,
+      totalLocations: result.totalLocations,
       currentLocation: {
         latitude,
         longitude,
         accuracy,
         timestamp: recordedAt,
       },
-      mileage: (activeTrip as any).mileage,
-      duration: (activeTrip as any).duration,
+      mileage: result.mileage,
+      duration: result.duration,
     });
 
     res.json({
@@ -469,6 +546,10 @@ export const updateMetrics = async (
 ): Promise<void> => {
   try {
     const { id: deliveryId } = req.params;
+    if (!isValidUuid(deliveryId)) {
+      res.status(400).json({ success: false, message: 'ID de delivery inválido', error: 'Invalid UUID' });
+      return;
+    }
     const body = req.body;
     const metrics: UpdateMetricsRequest = {
       currentSpeed: Number(body.currentSpeed) || 0,
@@ -484,11 +565,35 @@ export const updateMetrics = async (
       validLocations: Number(body.validLocations) || 0,
     };
 
-    const activeTrip = await Trip.findOne({
-      where: { deliveryId, status: 'active' },
+    const mergedMetrics = await sequelize.transaction(async (transaction) => {
+      const activeTrip = await Trip.findOne({
+        where: { deliveryId, status: 'active' },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (!activeTrip) return null;
+
+      const prev = activeTrip.getRealTimeMetrics();
+      const next: UpdateMetricsRequest = {
+        currentSpeed: metrics.currentSpeed,
+        averageSpeed: metrics.averageSpeed > 0 ? metrics.averageSpeed : prev?.averageSpeed || 0,
+        maxSpeed: Math.max(prev?.maxSpeed || 0, metrics.maxSpeed),
+        totalDistance: Math.max((activeTrip as any).mileage || 0, metrics.totalDistance),
+        totalTime: Math.max(prev?.totalTime || 0, metrics.totalTime),
+        validLocations: Math.max(prev?.validLocations || 0, metrics.validLocations),
+      };
+
+      activeTrip.setRealTimeMetrics({
+        ...next,
+        lastSpeedUpdate: new Date(),
+      });
+
+      await activeTrip.save({ transaction });
+      return next;
     });
 
-    if (!activeTrip) {
+    if (!mergedMetrics) {
       res.status(404).json({
         success: false,
         message: 'No hay viaje activo',
@@ -497,22 +602,16 @@ export const updateMetrics = async (
       return;
     }
 
-    activeTrip.setRealTimeMetrics({
-      ...metrics,
-      lastSpeedUpdate: new Date(),
-    });
-
-    await activeTrip.save();
     markDeliverySeen(deliveryId);
 
     const io = getIO(req);
     io.to('admins').emit('metricsUpdate', {
       deliveryId,
-      currentSpeed: metrics.currentSpeed,
-      averageSpeed: metrics.averageSpeed,
-      maxSpeed: metrics.maxSpeed,
-      totalDistance: metrics.totalDistance,
-      totalTime: metrics.totalTime,
+      currentSpeed: mergedMetrics.currentSpeed,
+      averageSpeed: mergedMetrics.averageSpeed,
+      maxSpeed: mergedMetrics.maxSpeed,
+      totalDistance: mergedMetrics.totalDistance,
+      totalTime: mergedMetrics.totalTime,
     });
 
     res.json({

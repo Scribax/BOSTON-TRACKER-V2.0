@@ -15,11 +15,13 @@ import jwt from 'jsonwebtoken';
 import 'dotenv/config';
 import { getJwtSecret } from '@config/auth';
 import { sequelize, testConnection } from '@config/database';
+import { User } from '@models/index';
 import authRoutes from './routes/auth';
 import deliveryRoutes from './routes/deliveries';
 import tripRoutes from './routes/trips';
 import apkRoutes from './routes/apk';
 import { markDeliverySeen } from './utils/connectionState';
+import { isValidCoordinate } from './utils/geo';
 import type {
   ApiResponse,
   AuthenticatedRequest,
@@ -110,26 +112,30 @@ if (NODE_ENV === 'development') {
 // SOCKET.IO AUTHENTICATION
 // ==========================================
 
-io.use((socket, next) => {
+io.use(async (socket, next) => {
   const token = socket.handshake.auth.token as string | undefined;
 
   if (!token || token === 'undefined' || token === 'null') {
-    socket.data.userId = null;
-    return next();
+    return next(new Error('Unauthorized: token required'));
   }
 
   try {
     const decoded = jwt.verify(token, getJwtSecret()) as { id: string; role?: string };
-    socket.data.userId = decoded.id;
-    socket.data.role = decoded.role ?? null;
-    console.log(`🔐 Socket auth OK: ${socket.id} user=${decoded.id} role=${decoded.role ?? 'unknown'}`);
+    const user = await User.findByPk(decoded.id, {
+      attributes: ['id', 'role', 'isActive'],
+    });
+    if (!user || !user.isActive) {
+      console.warn(`⚠️ Socket auth rejected (inactive/missing user): ${socket.id} user=${decoded.id}`);
+      return next(new Error('Unauthorized: user inactive or not found'));
+    }
+    socket.data.userId = user.id;
+    socket.data.role = user.role;
+    console.log(`🔐 Socket auth OK: ${socket.id} user=${user.id} role=${user.role}`);
     next();
   } catch (error) {
     const reason = error instanceof Error ? error.name : 'UnknownError';
     console.warn(`⚠️ Socket auth failed: ${socket.id} reason=${reason}`);
-    socket.data.userId = null;
-    socket.data.role = null;
-    next();
+    next(new Error(`Unauthorized: ${reason}`));
   }
 });
 
@@ -141,22 +147,11 @@ io.on('connection', (socket) => {
   console.log(`🔌 Client connected: ${socket.id} (User: ${socket.data.userId})`);
 
   socket.on('join-admin', () => {
-    const token = socket.handshake.auth.token as string | undefined;
-    if (!token || token === 'undefined' || token === 'null') {
-      console.warn(`⚠️ join-admin without token: ${socket.id}`);
-      return;
-    }
-    try {
-      const decoded = jwt.verify(token, getJwtSecret()) as { id: string; role?: string };
-      if (decoded.role === 'admin') {
-        socket.join('admins');
-        console.log(`👤 ${socket.id} joined admin room (verified)`);
-      } else {
-        console.warn(`⚠️ Non-admin tried to join admin room: ${socket.id} role=${decoded.role ?? 'unknown'}`);
-      }
-    } catch (error) {
-      const reason = error instanceof Error ? error.name : 'UnknownError';
-      console.warn(`⚠️ Invalid token in join-admin: ${socket.id} reason=${reason}`);
+    if (socket.data.role === 'admin' && socket.data.userId) {
+      socket.join('admins');
+      console.log(`👤 ${socket.id} joined admin room (verified)`);
+    } else {
+      console.warn(`⚠️ Non-admin tried to join admin room: ${socket.id} role=${socket.data.role ?? 'unknown'}`);
     }
   });
 
@@ -183,6 +178,22 @@ io.on('connection', (socket) => {
 
   socket.on('location-update', async (data) => {
     try {
+      if (
+        !socket.data.userId ||
+        !data?.userId ||
+        (socket.data.userId !== data.userId && socket.data.role !== 'admin')
+      ) {
+        console.warn(`⚠️ Unauthorized location-update: ${socket.id}`);
+        return;
+      }
+      if (
+        typeof data.latitude !== 'number' ||
+        typeof data.longitude !== 'number' ||
+        !isValidCoordinate(data.latitude, data.longitude)
+      ) {
+        return;
+      }
+
       markDeliverySeen(data.userId);
 
       io.to('admins').emit('locationUpdate', {
@@ -191,7 +202,7 @@ io.on('connection', (socket) => {
           latitude: data.latitude,
           longitude: data.longitude,
           accuracy: data.accuracy,
-          timestamp: new Date(data.timestamp),
+          timestamp: new Date(data.timestamp || Date.now()),
         },
         mileage: 0,
         duration: 0,
@@ -223,6 +234,13 @@ io.on('connection', (socket) => {
 
   socket.on('deliveryDestinationAck', (data: { deliveryId: string; assignedAt: string }) => {
     if (!data?.deliveryId || !data?.assignedAt) return;
+    if (
+      !socket.data.userId ||
+      (socket.data.userId !== data.deliveryId && socket.data.role !== 'admin')
+    ) {
+      console.warn(`⚠️ Unauthorized deliveryDestinationAck: ${socket.id}`);
+      return;
+    }
     acknowledgeDeliveryDestination(data.deliveryId, data.assignedAt);
     console.log(`✅ deliveryDestination acknowledged for ${data.deliveryId} at ${data.assignedAt}`);
     io.to('admins').emit('deliveryDestinationAck', {
@@ -311,21 +329,29 @@ const startServer = async (): Promise<void> => {
   }
 };
 
-process.on('SIGTERM', async () => {
-  console.log('SIGTERM received, shutting down gracefully...');
-  server.close(() => {
-    console.log('Server closed');
-    process.exit(0);
-  });
-});
+const gracefulShutdown = (signal: string) => {
+  console.log(`${signal} received, shutting down gracefully...`);
+  const forceTimer = setTimeout(() => {
+    console.warn('Force exiting after shutdown timeout');
+    process.exit(1);
+  }, 5000);
+  forceTimer.unref();
 
-process.on('SIGINT', async () => {
-  console.log('SIGINT received, shutting down gracefully...');
-  server.close(() => {
-    console.log('Server closed');
-    process.exit(0);
+  io.close(() => {
+    server.close(async () => {
+      try {
+        await sequelize.close();
+      } catch (err) {
+        console.error('Error closing database:', err);
+      }
+      console.log('Server closed');
+      process.exit(0);
+    });
   });
-});
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 startServer();
 

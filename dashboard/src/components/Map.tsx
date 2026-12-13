@@ -13,16 +13,37 @@ interface MapProps {
   centerRequest?: number;
 }
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export default function Map({ deliveries, selectedId, onSelect, onAssignDestination, centerRequest }: MapProps) {
   const mapRef = useRef<L.Map | null>(null);
   const markersRef = useRef<Record<string, L.Marker>>({});
   const containerRef = useRef<HTMLDivElement>(null);
   const hasAutocentered = useRef(false);
   const onAssignDestinationRef = useRef(onAssignDestination);
+  const onSelectRef = useRef(onSelect);
+  const deliveriesRef = useRef(deliveries);
+  const selectedIdRef = useRef(selectedId);
 
   useEffect(() => {
     onAssignDestinationRef.current = onAssignDestination;
   }, [onAssignDestination]);
+
+  useEffect(() => {
+    onSelectRef.current = onSelect;
+  }, [onSelect]);
+
+  useEffect(() => {
+    deliveriesRef.current = deliveries;
+    selectedIdRef.current = selectedId;
+  }, [deliveries, selectedId]);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -50,6 +71,8 @@ export default function Map({ deliveries, selectedId, onSelect, onAssignDestinat
       mapRef.current?.off('contextmenu');
       mapRef.current?.remove();
       mapRef.current = null;
+      markersRef.current = {};
+      hasAutocentered.current = false;
     };
   }, []);
 
@@ -79,6 +102,8 @@ export default function Map({ deliveries, selectedId, onSelect, onAssignDestinat
         hasAutocentered.current = true;
       }
       const isSelected = delivery.id === selectedId;
+      const safeName = escapeHtml(delivery.name);
+      const safeEmployeeId = escapeHtml(delivery.employeeId);
 
       const icon = L.divIcon({
         className: 'custom-marker',
@@ -91,7 +116,7 @@ export default function Map({ deliveries, selectedId, onSelect, onAssignDestinat
               </svg>
             </div>
             <div class="absolute -bottom-6 whitespace-nowrap bg-gray-900 text-white text-xs px-2 py-0.5 rounded">
-              ${delivery.name}
+              ${safeName}
             </div>
           </div>
         `,
@@ -112,25 +137,29 @@ export default function Map({ deliveries, selectedId, onSelect, onAssignDestinat
         markersRef.current[delivery.id].setLatLng([latitude, longitude]);
         markersRef.current[delivery.id].setIcon(icon);
         markersRef.current[delivery.id].getPopup()?.setContent(
-          `<div style="font-size:12px;font-weight:600">${delivery.name}</div><div style="font-size:11px;color:#6b7280">${delivery.employeeId}</div>${batteryHtml}${gpsHtml}`
+          `<div style="font-size:12px;font-weight:600">${safeName}</div><div style="font-size:11px;color:#6b7280">${safeEmployeeId}</div>${batteryHtml}${gpsHtml}`
         );
       } else {
         const marker = L.marker([latitude, longitude], { icon }).addTo(mapRef.current!);
         marker.bindPopup(
-          `<div style="font-size:12px;font-weight:600">${delivery.name}</div><div style="font-size:11px;color:#6b7280">${delivery.employeeId}</div>${batteryHtml}${gpsHtml}`,
+          `<div style="font-size:12px;font-weight:600">${safeName}</div><div style="font-size:11px;color:#6b7280">${safeEmployeeId}</div>${batteryHtml}${gpsHtml}`,
           { offset: [0, -20], closeButton: false }
         );
-        marker.on('click', () => { onSelect?.(delivery.id); marker.openPopup(); });
+        marker.on('click', () => {
+          onSelectRef.current?.(delivery.id);
+          marker.openPopup();
+        });
         markersRef.current[delivery.id] = marker;
       }
     });
-
-  }, [deliveries, selectedId, onSelect]);
+  }, [deliveries, selectedId]);
 
   useEffect(() => {
-    if (!mapRef.current || centerRequest == null) return;
+    if (!mapRef.current || !centerRequest) return;
 
-    const selected = deliveries.find((d) => d.id === selectedId);
+    const currentDeliveries = deliveriesRef.current;
+    const currentSelectedId = selectedIdRef.current;
+    const selected = currentDeliveries.find((d) => d.id === currentSelectedId);
     const lat = selected?.location?.latitude;
     const lng = selected?.location?.longitude;
 
@@ -139,14 +168,16 @@ export default function Map({ deliveries, selectedId, onSelect, onAssignDestinat
       return;
     }
 
-    const validPoints = deliveries
+    const validPoints = currentDeliveries
       .filter((d) => d.location?.latitude != null && d.location?.longitude != null)
       .map((d) => [d.location!.latitude, d.location!.longitude] as [number, number]);
 
-    if (validPoints.length > 1) {
+    if (validPoints.length === 1) {
+      mapRef.current.setView(validPoints[0], 15, { animate: true });
+    } else if (validPoints.length > 1) {
       mapRef.current.fitBounds(L.latLngBounds(validPoints), { padding: [40, 40], animate: true, maxZoom: 16 });
     }
-  }, [centerRequest, deliveries, selectedId]);
+  }, [centerRequest]);
 
   return <div ref={containerRef} className="w-full h-full" />;
 }

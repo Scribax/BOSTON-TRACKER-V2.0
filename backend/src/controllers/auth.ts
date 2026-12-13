@@ -7,9 +7,12 @@ import jwt from 'jsonwebtoken';
 import { Op } from 'sequelize';
 
 import { getJwtExpire, getJwtRefreshExpire, getJwtSecret } from '@config/auth';
-import { User, Trip, Location } from '@models/index';
+import { User, Trip, Location, sequelize } from '@models/index';
 import { Server as SocketIOServer } from 'socket.io';
 import { calculateTotalDistance, filterGPSNoise, calculateAverageSpeed } from '@utils/geo';
+import { clearDeliverySeen } from '@utils/connectionState';
+import { clearDeliveryDestinations } from '@utils/deliveryDestinationStore';
+import { isValidUuid } from '@utils/validation';
 import type {
   ApiResponse,
   AuthenticatedRequest,
@@ -237,27 +240,27 @@ export const getAllUsers = async (
       order: [['createdAt', 'DESC']],
     });
 
-    const usersWithTripInfo = await Promise.all(
-      users.map(async (user) => {
-        const userDTO = toUserDTO(user);
+    const activeTrips = await Trip.findAll({
+      where: { status: 'active' },
+      attributes: ['id', 'deliveryId'],
+    });
+    const activeTripByDelivery = new Map<string, string>();
+    for (const t of activeTrips) {
+      activeTripByDelivery.set((t as any).deliveryId, (t as any).id);
+    }
 
-        if (user.role === 'delivery') {
-          const activeTrip = await Trip.findOne({
-            where: { deliveryId: user.id, status: 'active' },
-          });
-
-          if (activeTrip) {
-            return {
-              ...userDTO,
-              hasActiveTrip: true,
-              tripId: (activeTrip as any).id,
-            };
-          }
-        }
-
-        return userDTO;
-      })
-    );
+    const usersWithTripInfo = users.map((user) => {
+      const userDTO = toUserDTO(user);
+      const activeTripId = user.role === 'delivery' ? activeTripByDelivery.get(user.id) : undefined;
+      if (activeTripId) {
+        return {
+          ...userDTO,
+          hasActiveTrip: true,
+          tripId: activeTripId,
+        };
+      }
+      return userDTO;
+    });
 
     res.json({
       success: true,
@@ -374,7 +377,21 @@ export const updateUser = async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
+    if (!isValidUuid(id)) {
+      res.status(400).json({ success: false, message: 'ID de usuario inválido', error: 'Invalid UUID' });
+      return;
+    }
+
     const { name, email, employeeId, password, role, phone, isActive } = req.body;
+
+    if (req.user?.id === id && isActive === false) {
+      res.status(400).json({
+        success: false,
+        message: 'No podés desactivar tu propio usuario',
+        error: 'Cannot deactivate self',
+      });
+      return;
+    }
 
     const user = await User.findByPk(id);
 
@@ -387,9 +404,60 @@ export const updateUser = async (
       return;
     }
 
+    const nextRole = role || user.role;
+    const nextEmail = typeof email === 'string' ? email.trim() || null : user.email ?? null;
+    const nextEmployeeId =
+      typeof employeeId === 'string' ? employeeId.trim() || null : user.employeeId ?? null;
+
+    if (nextRole === 'admin' && !nextEmail) {
+      res.status(400).json({
+        success: false,
+        message: 'Email es requerido para administradores',
+        error: 'Email required for admin',
+      });
+      return;
+    }
+
+    if (nextRole === 'delivery' && !nextEmployeeId) {
+      res.status(400).json({
+        success: false,
+        message: 'ID de empleado es requerido para deliveries',
+        error: 'EmployeeId required for delivery',
+      });
+      return;
+    }
+
+    if (nextEmail) {
+      const existingEmail = await User.findOne({
+        where: { email: nextEmail, id: { [Op.ne]: id } },
+      });
+      if (existingEmail) {
+        res.status(400).json({
+          success: false,
+          message: 'Email ya existe',
+          error: 'Email already exists',
+        });
+        return;
+      }
+    }
+
+    if (nextEmployeeId) {
+      const existingEmployeeId = await User.findOne({
+        where: { employeeId: nextEmployeeId, id: { [Op.ne]: id } },
+      });
+      if (existingEmployeeId) {
+        res.status(400).json({
+          success: false,
+          message: 'ID de empleado ya existe',
+          error: 'EmployeeId already exists',
+        });
+        return;
+      }
+    }
+
     if (typeof name === 'string' && name.trim()) user.name = name.trim();
-    if (typeof email === 'string') user.email = email.trim() || (null as any);
-    if (typeof employeeId === 'string') user.employeeId = employeeId.trim() || (null as any);
+    if (typeof email === 'string') user.email = nextEmail as any;
+    if (typeof employeeId === 'string') user.employeeId = nextEmployeeId as any;
     if (typeof password === 'string' && password.length > 0) user.password = password;
     if (role) user.role = role;
     if (typeof phone === 'string') user.phone = phone.trim() || (null as any);
@@ -403,6 +471,7 @@ export const updateUser = async (
       io.to(`delivery-${id}`).emit('forceLogout', {
         reason: 'Tu cuenta fue desactivada por el administrador.',
       });
+      await disconnectUserSockets(io, id);
     }
 
     res.json({
@@ -426,6 +495,15 @@ export const updateUser = async (
 
 const getIO = (req: AuthenticatedRequest): SocketIOServer => {
   return (req as AuthenticatedRequest & { io: SocketIOServer }).io;
+};
+
+const disconnectUserSockets = async (io: SocketIOServer, userId: string): Promise<void> => {
+  const sockets = await io.fetchSockets();
+  for (const s of sockets) {
+    if (s.data?.userId === userId) {
+      s.disconnect(true);
+    }
+  }
 };
 
 const stopActiveTrip = async (userId: string, io: SocketIOServer): Promise<void> => {
@@ -479,6 +557,19 @@ export const deleteUser = async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
+    if (!isValidUuid(id)) {
+      res.status(400).json({ success: false, message: 'ID de usuario inválido', error: 'Invalid UUID' });
+      return;
+    }
+
+    if (req.user?.id === id) {
+      res.status(400).json({
+        success: false,
+        message: 'No podés eliminar tu propio usuario',
+        error: 'Cannot delete self',
+      });
+      return;
+    }
 
     const user = await User.findByPk(id);
 
@@ -498,8 +589,24 @@ export const deleteUser = async (
     io.to(`delivery-${id}`).emit('forceLogout', {
       reason: 'Tu cuenta fue eliminada por el administrador.',
     });
+    await disconnectUserSockets(io, id);
 
-    await user.destroy();
+    await sequelize.transaction(async (transaction) => {
+      const userTrips = await Trip.findAll({
+        where: { deliveryId: id },
+        attributes: ['id'],
+        transaction,
+      });
+      const tripIds = userTrips.map((t) => (t as any).id as string);
+      if (tripIds.length > 0) {
+        await Location.destroy({ where: { tripId: tripIds }, transaction });
+        await Trip.destroy({ where: { deliveryId: id }, transaction });
+      }
+      await user.destroy({ transaction });
+    });
+
+    clearDeliverySeen(id);
+    clearDeliveryDestinations(id);
 
     res.json({
       success: true,

@@ -43,7 +43,7 @@ class DeliveryForegroundService {
       foregroundTaskOptions: ForegroundTaskOptions(
         eventAction: ForegroundTaskEventAction.repeat(5000),
         autoRunOnBoot: false,
-        autoRunOnMyPackageReplaced: true,
+        autoRunOnMyPackageReplaced: false,
         allowWakeLock: true,
         allowWifiLock: true,
       ),
@@ -425,7 +425,13 @@ class DeliveryTaskHandler extends TaskHandler {
       _lastDestinationKey = key;
       await FlutterForegroundTask.saveData(
           key: DeliveryForegroundService.keyLastDestKey, value: key);
-      await _showDestinationNotification(destMap);
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final mainIsAlive =
+          _mainHeartbeatMs > 0 && (nowMs - _mainHeartbeatMs) < 12000;
+      if (!mainIsAlive) {
+        await _showDestinationNotification(destMap);
+      }
       FlutterForegroundTask.sendDataToMain({
         'type': 'deliveryDestination',
         'data': destMap,

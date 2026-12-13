@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import DashboardLayout from '@/components/DashboardLayout';
 import ActiveDeliveryCard from '@/components/ActiveDeliveryCard';
@@ -11,9 +11,19 @@ import { Truck, Radio, Search, WifiOff, Focus, MapPin, X } from 'lucide-react';
 
 const Map = dynamic(() => import('@/components/Map'), { ssr: false });
 
+let sharedAudioCtx: AudioContext | null = null;
+
 function playBeep() {
   try {
-    const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume();
+    }
+    const ctx = sharedAudioCtx;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.connect(gain);
@@ -30,6 +40,7 @@ function playBeep() {
 export default function TrackingPage() {
   const [deliveries, setDeliveries] = useState<ActiveDelivery[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
   const [search, setSearch] = useState('');
   const [centerRequest, setCenterRequest] = useState(0);
   const [menuPoint, setMenuPoint] = useState<{ latitude: number; longitude: number; x: number; y: number } | null>(null);
@@ -58,10 +69,36 @@ export default function TrackingPage() {
       setDeliveries((prev) =>
         mapped.map((d) => {
           const existing = prev.find((p) => p.id === d.id);
-          if (existing && d.location && d.location.batteryLevel == null && existing.location?.batteryLevel != null) {
-            return { ...d, location: { ...d.location, batteryLevel: existing.location.batteryLevel } };
-          }
-          return d;
+          if (!existing) return d;
+
+          const existingLocTs = existing.location?.timestamp
+            ? new Date(existing.location.timestamp).getTime()
+            : 0;
+          const polledLocTs = d.location?.timestamp
+            ? new Date(d.location.timestamp).getTime()
+            : 0;
+          const keepExistingLoc = existing.location && existingLocTs > polledLocTs;
+
+          const existingSeenTs = existing.lastSeenAt ? new Date(existing.lastSeenAt).getTime() : 0;
+          const polledSeenTs = d.lastSeenAt ? new Date(d.lastSeenAt).getTime() : 0;
+          const keepExistingSeen = existingSeenTs > polledSeenTs;
+
+          const nextLoc = keepExistingLoc ? existing.location : d.location;
+          const normalizedLoc =
+            nextLoc && nextLoc.batteryLevel == null && existing.location?.batteryLevel != null
+              ? { ...nextLoc, batteryLevel: existing.location.batteryLevel }
+              : nextLoc;
+
+          return {
+            ...d,
+            location: normalizedLoc,
+            mileage: keepExistingLoc ? Math.max(d.mileage ?? 0, existing.mileage ?? 0) : d.mileage,
+            totalLocations: keepExistingLoc
+              ? Math.max(d.totalLocations ?? 0, existing.totalLocations ?? 0)
+              : d.totalLocations,
+            lastSeenAt: keepExistingSeen ? existing.lastSeenAt : d.lastSeenAt,
+            isOnline: keepExistingSeen ? existing.isOnline : d.isOnline,
+          };
         })
       );
     } catch (err) {
@@ -80,6 +117,7 @@ export default function TrackingPage() {
   }, []);
 
   useEffect(() => {
+    selectedIdRef.current = selectedId;
     if (selectedId) {
       void fetchDestinationTimeline(selectedId);
     }
@@ -89,12 +127,12 @@ export default function TrackingPage() {
     fetchActiveTrips();
     const interval = setInterval(fetchActiveTrips, 10000);
     const timelineInterval = setInterval(() => {
-      if (selectedId) fetchDestinationTimeline(selectedId);
+      if (selectedIdRef.current) fetchDestinationTimeline(selectedIdRef.current);
     }, 15000);
 
     const socket = getSocket();
 
-    socket.on('tripStarted', (data: any) => {
+    const onTripStarted = (data: any) => {
       const newDelivery: ActiveDelivery = {
         id: data.deliveryId,
         name: data.deliveryName || 'Sin nombre',
@@ -114,9 +152,9 @@ export default function TrackingPage() {
         playBeep();
         return [...prev, newDelivery];
       });
-    });
+    };
 
-    socket.on('tripStopped', (data: any) => {
+    const onTripStopped = (data: any) => {
       setDeliveries((prev) => prev.filter((d) => d.id !== data.deliveryId));
       setSelectedId((prev) => (prev === data.deliveryId ? null : prev));
       setDestinationTimeline((prev) => {
@@ -124,9 +162,9 @@ export default function TrackingPage() {
         delete next[data.deliveryId];
         return next;
       });
-    });
+    };
 
-    socket.on('locationUpdate', (data: any) => {
+    const onLocationUpdate = (data: any) => {
       const loc = {
         deliveryId: data.deliveryId,
         latitude: data.currentLocation?.latitude ?? data.latitude,
@@ -153,9 +191,9 @@ export default function TrackingPage() {
           };
         })
       );
-    });
+    };
 
-    socket.on('metricsUpdate', (data: any) => {
+    const onMetricsUpdate = (data: any) => {
       setDeliveries((prev) =>
         prev.map((d) =>
           d.id === data.deliveryId
@@ -163,9 +201,9 @@ export default function TrackingPage() {
             : d
         )
       );
-    });
+    };
 
-    socket.on('deliveryDestination', (data: DeliveryDestination) => {
+    const onDeliveryDestination = (data: DeliveryDestination) => {
       setDeliveries((prev) =>
         prev.map((d) =>
           d.id === data.deliveryId
@@ -181,9 +219,9 @@ export default function TrackingPage() {
         ...prev,
         [data.deliveryId]: [data, ...(prev[data.deliveryId] || [])].slice(0, 20),
       }));
-    });
+    };
 
-    socket.on('deliveryDestinationAck', (data: any) => {
+    const onDeliveryDestinationAck = (data: any) => {
       setDeliveries((prev) =>
         prev.map((d) =>
           d.id === data.deliveryId && d.lastDestination?.assignedAt === data.assignedAt
@@ -205,7 +243,14 @@ export default function TrackingPage() {
             : item
         ),
       }));
-    });
+    };
+
+    socket.on('tripStarted', onTripStarted);
+    socket.on('tripStopped', onTripStopped);
+    socket.on('locationUpdate', onLocationUpdate);
+    socket.on('metricsUpdate', onMetricsUpdate);
+    socket.on('deliveryDestination', onDeliveryDestination);
+    socket.on('deliveryDestinationAck', onDeliveryDestinationAck);
 
     const statusTimer = setInterval(() => {
       setDeliveries((prev) =>
@@ -225,21 +270,25 @@ export default function TrackingPage() {
       clearInterval(interval);
       clearInterval(timelineInterval);
       clearInterval(statusTimer);
-      socket.off('tripStarted');
-      socket.off('tripStopped');
-      socket.off('locationUpdate');
-      socket.off('metricsUpdate');
-      socket.off('deliveryDestination');
-      socket.off('deliveryDestinationAck');
+      socket.off('tripStarted', onTripStarted);
+      socket.off('tripStopped', onTripStopped);
+      socket.off('locationUpdate', onLocationUpdate);
+      socket.off('metricsUpdate', onMetricsUpdate);
+      socket.off('deliveryDestination', onDeliveryDestination);
+      socket.off('deliveryDestinationAck', onDeliveryDestinationAck);
     };
-  }, [fetchActiveTrips, fetchDestinationTimeline, selectedId]);
+  }, [fetchActiveTrips, fetchDestinationTimeline]);
 
   const sendDestination = async (deliveryId: string) => {
     if (!menuPoint) return;
     const delivery = deliveries.find((d) => d.id === deliveryId);
     if (!delivery) return;
-    const assignedAt = new Date().toISOString();
     const socket = getSocket();
+    if (!socket.connected) {
+      alert('No hay conexión en tiempo real con el servidor. Intentá nuevamente cuando el estado figure Conectado.');
+      return;
+    }
+    const assignedAt = new Date().toISOString();
     socket.emit('deliveryDestination', {
       deliveryId,
       deliveryName: delivery.name,
@@ -275,8 +324,9 @@ export default function TrackingPage() {
       await api.post(`/deliveries/${deliveryId}/stop`);
       setDeliveries((prev) => prev.filter((d) => d.id !== deliveryId));
       setSelectedId((prev) => (prev === deliveryId ? null : prev));
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error stopping trip:', err);
+      alert(err?.response?.data?.message || 'Error al detener el viaje');
     }
   };
 

@@ -52,7 +52,7 @@ export default function HistoryPage() {
           return false;
         }
       }
-      if (filterDateFrom && new Date(t.startTime) < new Date(filterDateFrom)) return false;
+      if (filterDateFrom && new Date(t.startTime) < new Date(filterDateFrom + 'T00:00:00')) return false;
       if (filterDateTo && new Date(t.startTime) > new Date(filterDateTo + 'T23:59:59')) return false;
       return true;
     });

@@ -6,6 +6,7 @@ const SOCKET_URL = process.env.NEXT_PUBLIC_SOCKET_URL || 'http://186.64.123.103'
 
 let socket: Socket | null = null;
 let refreshingSocketAuth = false;
+let tokenRefreshListenerBound = false;
 
 function setSocketAuthFromCookie() {
   const token = Cookies.get('token');
@@ -13,6 +14,20 @@ function setSocketAuthFromCookie() {
     socket.auth = { token };
   }
   return token;
+}
+
+function bindTokenRefreshListener() {
+  if (tokenRefreshListenerBound || typeof window === 'undefined') return;
+  tokenRefreshListenerBound = true;
+  window.addEventListener('boston:tokenRefreshed', () => {
+    if (!socket) return;
+    setSocketAuthFromCookie();
+    if (socket.connected) {
+      socket.disconnect().connect();
+    } else {
+      socket.connect();
+    }
+  });
 }
 
 async function refreshAndReconnectSocket() {
@@ -29,6 +44,7 @@ async function refreshAndReconnectSocket() {
 }
 
 export function getSocket(): Socket {
+  bindTokenRefreshListener();
   if (!socket) {
     const token = Cookies.get('token');
     socket = io(SOCKET_URL, {
@@ -63,10 +79,6 @@ export function getSocket(): Socket {
       if (reason === 'io server disconnect') {
         void refreshAndReconnectSocket();
       }
-    });
-
-    socket.on('locationUpdate', (data: any) => {
-      console.log('📍 locationUpdate received:', data);
     });
   } else if (!socket.connected) {
     setSocketAuthFromCookie();

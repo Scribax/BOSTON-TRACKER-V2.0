@@ -177,6 +177,11 @@ Trip.init(
       { fields: ['status'] },
       { fields: ['startTime'] },
       { fields: ['deliveryId', 'startTime'] },
+      {
+        unique: true,
+        fields: ['deliveryId'],
+        where: { status: 'active' },
+      },
     ],
   }
 );

@@ -3,9 +3,11 @@
 // ==========================================
 
 import { Router, Response } from 'express';
+import { Op, QueryTypes } from 'sequelize';
 
-import { Trip, User, Location } from '@models/index';
+import { Trip, User, Location, sequelize } from '@models/index';
 import { authenticate, authorize } from '@middleware/auth';
+import { isValidUuid } from '@utils/validation';
 import type { ApiResponse, AuthenticatedRequest } from '../types/index';
 
 const router = Router();
@@ -42,38 +44,54 @@ router.get('/history', authenticate, authorize('admin'), async (
       offset,
     });
 
-    const tripsData = await Promise.all(
-      trips.map(async (trip) => {
-        const locationCount = await Location.count({
-          where: { tripId: (trip as any).id },
-        });
+    const tripIds = trips.map((t) => (t as any).id as string);
+    const statsByTripId = new Map<string, { locationCount: number; maxSpeed: number }>();
 
-        // Calculate max speed from location records
-        const maxSpeedRecord = await Location.findOne({
-          where: { tripId: (trip as any).id },
-          order: [['speed', 'DESC']],
-          attributes: ['speed'],
+    if (tripIds.length > 0) {
+      const statsRows = await sequelize.query<{
+        tripId: string;
+        locationCount: number;
+        maxSpeed: number;
+      }>(
+        `SELECT "tripId", COUNT(*)::int AS "locationCount", COALESCE(MAX("speed"), 0)::float AS "maxSpeed"
+         FROM "locations"
+         WHERE "tripId" IN (:tripIds)
+         GROUP BY "tripId"`,
+        { replacements: { tripIds }, type: QueryTypes.SELECT }
+      );
+      for (const row of statsRows) {
+        statsByTripId.set(row.tripId, {
+          locationCount: Number(row.locationCount) || 0,
+          maxSpeed: Number(row.maxSpeed) || 0,
         });
-        const maxSpeed = maxSpeedRecord ? ((maxSpeedRecord as any).speed || 0) : 0;
+      }
+    }
 
-        return {
-          id: (trip as any).id,
-          deliveryId: (trip as any).deliveryId,
-          delivery: (trip as any).delivery ? {
-            name: (trip as any).delivery.name,
-            employeeId: (trip as any).delivery.employeeId,
-          } : null,
-          startTime: (trip as any).startTime,
-          endTime: (trip as any).endTime,
-          totalMileage: (trip as any).mileage || 0,
-          totalTime: ((trip as any).duration || trip.getDuration() || 0) * 60,
-          averageSpeed: (trip as any).averageSpeed || trip.getAverageSpeed() || 0,
-          maxSpeed,
-          status: (trip as any).status,
-          totalLocations: locationCount,
-        };
-      })
-    );
+    const tripsData = trips.map((trip) => {
+      const id = (trip as any).id as string;
+      const stats = statsByTripId.get(id);
+      const durationMin = (trip as any).duration ?? trip.getDuration() ?? 0;
+      const avgSpeed = (trip as any).averageSpeed ?? trip.getAverageSpeed() ?? 0;
+
+      return {
+        id,
+        deliveryId: (trip as any).deliveryId,
+        delivery: (trip as any).delivery
+          ? {
+              name: (trip as any).delivery.name,
+              employeeId: (trip as any).delivery.employeeId,
+            }
+          : null,
+        startTime: (trip as any).startTime,
+        endTime: (trip as any).endTime,
+        totalMileage: (trip as any).mileage || 0,
+        totalTime: durationMin * 60,
+        averageSpeed: avgSpeed,
+        maxSpeed: stats?.maxSpeed ?? 0,
+        status: (trip as any).status,
+        totalLocations: stats?.locationCount ?? 0,
+      };
+    });
 
     res.json({
       success: true,
@@ -105,6 +123,10 @@ router.get('/details/:id', authenticate, authorize('admin'), async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
+    if (!isValidUuid(id)) {
+      res.status(400).json({ success: false, message: 'ID de viaje inválido', error: 'Invalid UUID' });
+      return;
+    }
 
     const trip = await Trip.findByPk(id, {
       include: [
@@ -140,8 +162,8 @@ router.get('/details/:id', authenticate, authorize('admin'), async (
         startTime: (trip as any).startTime,
         endTime: (trip as any).endTime,
         mileage: (trip as any).mileage,
-        duration: trip.getDuration(),
-        averageSpeed: trip.getAverageSpeed(),
+        duration: (trip as any).duration ?? trip.getDuration(),
+        averageSpeed: (trip as any).averageSpeed ?? trip.getAverageSpeed(),
         status: (trip as any).status,
         locations: (trip as any).tripLocations || [],
       },
@@ -166,6 +188,10 @@ router.delete('/details/:id', authenticate, authorize('admin'), async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
+    if (!isValidUuid(id)) {
+      res.status(400).json({ success: false, message: 'ID de viaje inválido', error: 'Invalid UUID' });
+      return;
+    }
 
     const trip = await Trip.findByPk(id);
 
@@ -214,7 +240,7 @@ router.delete('/history/bulk-delete', authenticate, authorize('admin'), async (
   res: Response<ApiResponse>
 ): Promise<void> => {
   try {
-    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter(isValidUuid) : [];
 
     if (ids.length === 0) {
       res.status(400).json({

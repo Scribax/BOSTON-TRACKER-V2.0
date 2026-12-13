@@ -34,8 +34,13 @@ class AppSession {
     destinationService = DestinationService(storageService);
     await destinationService.init();
     destinationService.bindAckEmitter((payload) {
+      if (!socketService.isConnected) return false;
       socketService.emit('deliveryDestinationAck', payload);
+      return true;
     });
+    socketService.onConnected = () {
+      destinationService.flushPendingAcks();
+    };
 
     FlutterForegroundTask.addTaskDataCallback(_handleForegroundTaskData);
 

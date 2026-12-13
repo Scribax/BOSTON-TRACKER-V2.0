@@ -123,12 +123,12 @@ class LocationService {
       if (!await Permission.locationWhenInUse.isGranted) {
         await Permission.locationWhenInUse.request();
       }
+      if (await Permission.notification.isDenied) {
+        await Permission.notification.request();
+      }
       if (await Permission.locationWhenInUse.isGranted &&
           !await Permission.locationAlways.isGranted) {
         await Permission.locationAlways.request();
-      }
-      if (await Permission.notification.isDenied) {
-        await Permission.notification.request();
       }
       if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
         await FlutterForegroundTask.requestIgnoreBatteryOptimization();
@@ -208,18 +208,19 @@ class LocationService {
   }
 
   void stopTracking() {
-    if (!_isTracking) return;
-    _isTracking = false;
-    _positionStream?.cancel();
-    _positionStream = null;
-    _metricsTimer?.cancel();
-    _metricsTimer = null;
-    _batteryTimer?.cancel();
-    _batteryTimer = null;
-    _watchdogTimer?.cancel();
-    _watchdogTimer = null;
-    _gpsWarningController.add(null);
-    _logger.i('LocationService stopped');
+    if (_isTracking) {
+      _isTracking = false;
+      _positionStream?.cancel();
+      _positionStream = null;
+      _metricsTimer?.cancel();
+      _metricsTimer = null;
+      _batteryTimer?.cancel();
+      _batteryTimer = null;
+      _watchdogTimer?.cancel();
+      _watchdogTimer = null;
+      _gpsWarningController.add(null);
+      _logger.i('LocationService stopped');
+    }
     _setTrackingState(false);
   }
 
@@ -356,9 +357,10 @@ class LocationService {
         _consecutiveJumpCount = 0;
       } else {
         final timeDiffSeconds =
-            p.timestamp.difference(_lastPosition!.timestamp).inSeconds.abs();
+            p.timestamp.difference(_lastPosition!.timestamp).inMilliseconds.abs() /
+                1000.0;
         final timeDiffHours =
-            (timeDiffSeconds > 0 ? timeDiffSeconds : 1) / 3600.0;
+            (timeDiffSeconds >= 0.5 ? timeDiffSeconds : 0.5) / 3600.0;
         speedKmh = distKm / timeDiffHours;
 
         if (speedKmh > 150) {
@@ -399,7 +401,7 @@ class LocationService {
       }
     }
 
-    speedKmh = p.speed >= 0 ? p.speed * 3.6 : speedKmh;
+    speedKmh = p.speed > 0 ? p.speed * 3.6 : speedKmh;
     if (speedKmh > _maxSpeed && speedKmh <= 150) _maxSpeed = speedKmh;
 
     if (!isStationary) {
@@ -449,6 +451,13 @@ class LocationService {
       'timestamp': capturedAt.toIso8601String(),
     };
 
+    // Preserve chronological order: if a queue/flush is active, append directly and flush sequentially
+    if (_offlineQueue.isNotEmpty || _isFlushing) {
+      _bufferOfflineLocation(locationPayload);
+      _flushPendingOfflineLocations();
+      return;
+    }
+
     _apiService
         .updateLocation(
       latitude: p.latitude,
@@ -487,7 +496,7 @@ class LocationService {
       _offlineQueue.removeAt(0);
     }
     _offlineQueue.add(payload);
-    _storage.saveOfflineLocationQueue(_offlineQueue);
+    _storage.saveOfflineLocationQueue(List<Map<String, dynamic>>.from(_offlineQueue));
     _logger.i('Offline location buffered. Total queued: ${_offlineQueue.length}');
   }
 
@@ -520,6 +529,10 @@ class LocationService {
         if (response.success) {
           _offlineQueue.removeAt(0);
           flushed++;
+          if (flushed % 5 == 0) {
+            await _storage.saveOfflineLocationQueue(
+                List<Map<String, dynamic>>.from(_offlineQueue));
+          }
         } else if (response.code == 404) {
           _offlineQueue.clear();
           await _storage.clearOfflineLocationQueue();
@@ -539,7 +552,8 @@ class LocationService {
         }
       }
 
-      await _storage.saveOfflineLocationQueue(_offlineQueue);
+      await _storage.saveOfflineLocationQueue(
+          List<Map<String, dynamic>>.from(_offlineQueue));
       _logger.i(
           'Offline flush done: flushed=$flushed remaining=${_offlineQueue.length}');
     } catch (e) {

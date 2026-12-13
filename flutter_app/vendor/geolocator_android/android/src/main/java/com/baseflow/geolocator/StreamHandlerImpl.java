@@ -102,6 +102,7 @@ class StreamHandlerImpl implements EventChannel.StreamHandler {
 
     if (foregroundLocationService == null) {
       Log.e(TAG, "Location background service has not started correctly");
+      events.error("SERVICE_NOT_BOUND", "Location background service has not started correctly", null);
       return;
     }
 

@@ -92,7 +92,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       setState(() => _readiness = readiness);
     }
 
-    if (readiness.locationWhenInUseGranted) {
+    if (readiness.locationWhenInUseGranted && _activeTrip != null) {
       final user = await _storageService.getUser();
       final token = await _storageService.getToken() ?? user?.token;
       final refreshToken =
@@ -103,15 +103,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           token: token,
           refreshToken: refreshToken,
           deliveryName: user.name,
-          trackingActive: _activeTrip != null,
+          trackingActive: true,
         );
         await DeliveryForegroundService.start(
-          title: _activeTrip != null
-              ? 'Boston Tracker — En ruta'
-              : 'Boston Tracker activo',
-          text: _activeTrip != null
-              ? 'Siguiendo a ${user.name}'
-              : 'Esperando viaje y destinos',
+          title: 'Boston Tracker — En ruta',
+          text: 'Siguiendo a ${user.name}',
         );
       }
     }
@@ -138,6 +134,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _initServices() async {
     await _session.init();
+    if (!mounted) return;
     _setupSocketListeners();
 
     _unauthorizedSubscription = _apiService.onUnauthorized.listen((_) async {
@@ -194,6 +191,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
 
     final user = await _storageService.getUser();
+    if (!mounted) return;
     final token = await _storageService.getToken() ?? user?.token;
     final refreshToken =
         await _storageService.getRefreshToken() ?? user?.refreshToken;
@@ -208,15 +206,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
     }
 
+    if (!mounted) return;
     _destinationSubscription =
         _destinationService.destinations.listen((destination) {
       if (mounted) {
         setState(() => _lastDestination = destination);
       }
     });
-    _lastDestination = await _destinationService.getLastDestination();
+    final lastDest = await _destinationService.getLastDestination();
+    if (!mounted) return;
+    if (lastDest != null) {
+      setState(() => _lastDestination = lastDest);
+    }
 
     await _refreshReadinessAndEnsureService();
+    if (!mounted) return;
     await _loadActiveTrip();
   }
 
@@ -348,30 +352,33 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        title: const Row(
-          children: [
-            Icon(Icons.stop_circle, color: AppTheme.dangerColor),
-            SizedBox(width: 8),
-            Text('Viaje Detenido'),
+      builder: (dialogContext) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.stop_circle, color: AppTheme.dangerColor),
+              SizedBox(width: 8),
+              Text('Viaje Detenido'),
+            ],
+          ),
+          content: Text(
+            'Tu viaje ha sido detenido desde el dashboard.\n\n'
+            'Distancia: ${mileage.toStringAsFixed(2)} km\n'
+            'Duración: $durationMinutes min',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                _stoppedDialogOpen = false;
+                Navigator.pop(dialogContext);
+              },
+              child: const Text('Entendido'),
+            ),
           ],
         ),
-        content: Text(
-          'Tu viaje ha sido detenido desde el dashboard.\n\n'
-          'Distancia: ${mileage.toStringAsFixed(2)} km\n'
-          'Duración: $durationMinutes min',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              _stoppedDialogOpen = false;
-              Navigator.pop(dialogContext);
-            },
-            child: const Text('Entendido'),
-          ),
-        ],
       ),
-    );
+    ).then((_) => _stoppedDialogOpen = false);
   }
 
   Future<void> _loadActiveTrip() async {
@@ -394,6 +401,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             deliveryName: user?.name,
             initialDistanceKm: _activeTrip!.mileage,
             initialStartTime: _activeTrip!.startTime,
+            initialValidLocations: _activeTrip!.totalLocations,
           );
         }
       }

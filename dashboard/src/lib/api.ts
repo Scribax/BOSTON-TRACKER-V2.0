@@ -41,9 +41,16 @@ export async function refreshAuthSession(): Promise<boolean> {
         Cookies.set('user', JSON.stringify(user), COOKIE_OPTIONS);
       }
 
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('boston:tokenRefreshed'));
+      }
+
       return true;
-    } catch {
-      clearSession();
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status === 400 || status === 401 || status === 403) {
+        clearSession();
+      }
       return false;
     }
   })();
